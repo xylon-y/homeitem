@@ -12,6 +12,81 @@ use crate::db::{with_read, with_write};
 use crate::error::{AppError, AppResult};
 use crate::router;
 
+/// Extensions that can carry active browser content. Never accept them.
+const DANGEROUS_EXTS: &[&str] = &[
+    "html", "htm", "xhtml", "svg", "svgz", "js", "mjs", "cjs", "vbs", "htaccess",
+];
+/// Fixed, inert MIME types for common attachment extensions. The client's
+/// declared `Content-Type` is untrusted and is never stored verbatim.
+const SAFE_MIME_BY_EXT: &[(&str, &str)] = &[
+    ("png", "image/png"),
+    ("jpg", "image/jpeg"),
+    ("jpeg", "image/jpeg"),
+    ("gif", "image/gif"),
+    ("webp", "image/webp"),
+    ("bmp", "image/bmp"),
+    ("avif", "image/avif"),
+    ("pdf", "application/pdf"),
+    ("txt", "text/plain"),
+    ("md", "text/plain"),
+    ("log", "text/plain"),
+    ("csv", "text/csv"),
+    ("json", "application/json"),
+];
+/// Declared MIME types that must be rejected outright even for an unknown
+/// extension (defence in depth against active content).
+const DANGEROUS_MIMES: &[&str] = &[
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "application/javascript",
+    "text/javascript",
+    "application/ecmascript",
+    "text/vbscript",
+];
+
+/// Normalise a client-declared MIME to a fixed safe value based on the file
+/// extension. Unknown extensions become `application/octet-stream`; active
+/// content is rejected. This prevents stored-XSS via a crafted MIME type.
+fn sanitize_upload_mime(file_name: &str, declared: &str) -> AppResult<String> {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if DANGEROUS_EXTS.contains(&ext.as_str()) {
+        return Err(AppError::BadRequest("不支持上传该类型文件".into()));
+    }
+    // A known-safe extension fixes the stored MIME regardless of what the
+    // client claimed; the declared type is irrelevant for those bytes.
+    if let Some((_, safe)) = SAFE_MIME_BY_EXT.iter().find(|(e, _)| *e == ext) {
+        return Ok((*safe).to_string());
+    }
+    let base = declared.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if DANGEROUS_MIMES.contains(&base.as_str()) {
+        return Err(AppError::BadRequest("不支持上传该类型文件".into()));
+    }
+    Ok("application/octet-stream".to_string())
+}
+
+/// Resolve a stored MIME for download. Legacy rows may contain an unsafe
+/// value; map anything not on the allow-list to `application/octet-stream`.
+fn safe_download_mime(file_name: &str, stored: &str) -> String {
+    let ext = std::path::Path::new(file_name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if let Some((_, safe)) = SAFE_MIME_BY_EXT.iter().find(|(e, _)| *e == ext) {
+        return (*safe).to_string();
+    }
+    let base = stored.split(';').next().unwrap_or_default().trim().to_ascii_lowercase();
+    if SAFE_MIME_BY_EXT.iter().any(|(_, m)| *m == base) {
+        return base;
+    }
+    "application/octet-stream".to_string()
+}
+
 /// POST /api/v1/entities/{id}/attachments — multipart upload.
 ///
 /// Fields: `file` (binary), `type` (photo|manual|warranty|attachment|receipt),
@@ -64,11 +139,14 @@ pub async fn upload(
         .cloned()
         .unwrap_or_else(|| "attachment".into());
     let title = form.fields.get("title").cloned().unwrap_or_default();
-    let mime = file
+    let original_name = file.name().unwrap_or("upload.bin").to_string();
+    // Never trust the multipart Content-Type: normalise to a fixed safe MIME
+    // derived from the extension, and reject active content outright.
+    let declared = file
         .content_type()
         .map(|m| m.to_string())
         .unwrap_or_else(|| "application/octet-stream".into());
-    let original_name = file.name().unwrap_or("upload.bin").to_string();
+    let mime = sanitize_upload_mime(&original_name, &declared)?;
 
     // move the temp file into our upload dir: {entity_id}/{attachment_id}{ext}
     let attachment_id = uuid::Uuid::new_v4().to_string();
@@ -174,10 +252,29 @@ pub async fn download(
     let full = crate::db::safe_join(&config.upload_dir, &att.path)?;
     let bytes = std::fs::read(&full)
         .map_err(|_| AppError::NotFound("附件文件不可用".into()))?;
-    let mime = att.mime_type.clone();
+    // Serve only fixed, inert MIME types; legacy rows with an unsafe stored
+    // value are downgraded to octet-stream rather than rendered as HTML/JS.
+    let mime = safe_download_mime(&att.file_name, &att.mime_type);
+    // Images render inline in the gallery; every other type is forced to a
+    // download so a browser can never execute it in the app's origin.
+    let disposition = if mime.starts_with("image/") {
+        "inline"
+    } else {
+        "attachment"
+    };
     res.headers_mut().insert(
         salvo::http::header::CONTENT_TYPE,
         mime.parse().map_err(|_| AppError::Internal("bad mime".into()))?,
+    );
+    res.headers_mut().insert(
+        salvo::http::header::CONTENT_DISPOSITION,
+        format!("{disposition}; filename=\"{}\"", att.file_name.replace('"', "_"))
+            .parse()
+            .map_err(|_| AppError::Internal("bad disposition".into()))?,
+    );
+    res.headers_mut().insert(
+        salvo::http::header::X_CONTENT_TYPE_OPTIONS,
+        salvo::http::HeaderValue::from_static("nosniff"),
     );
     res.body(salvo::http::body::ResBody::Once(salvo::hyper::body::Bytes::from(bytes)));
     Ok(())
@@ -216,4 +313,34 @@ pub async fn delete(
 /// Media guard helper (attachment token or user token).
 fn require_media(config: &Config, req: &salvo::Request) -> AppResult<AuthUser> {
     crate::auth::guard::require_media(req, config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upload_mime_is_normalised() {
+        assert_eq!(sanitize_upload_mime("photo.PNG", "text/html").unwrap(), "image/png");
+        assert_eq!(sanitize_upload_mime("manual.pdf", "application/pdf").unwrap(), "application/pdf");
+        // Unknown extension is always inert.
+        assert!(sanitize_upload_mime("blob.bin", "text/html; charset=utf-8").is_err());
+        assert_eq!(sanitize_upload_mime("blob.bin", "image/png").unwrap(), "application/octet-stream");
+    }
+
+    #[test]
+    fn upload_rejects_active_content() {
+        assert!(sanitize_upload_mime("evil.html", "text/plain").is_err());
+        assert!(sanitize_upload_mime("evil.svg", "image/png").is_err());
+        // A safe extension pins the stored MIME, so a lying client header
+        // cannot turn the file into executable content.
+        assert_eq!(sanitize_upload_mime("note.txt", "application/javascript").unwrap(), "text/plain");
+    }
+
+    #[test]
+    fn download_mime_never_returns_html() {
+        assert_eq!(safe_download_mime("evil.html", "text/html"), "application/octet-stream");
+        assert_eq!(safe_download_mime("a.txt", "text/html"), "text/plain");
+        assert_eq!(safe_download_mime("a.png", "application/octet-stream"), "image/png");
+    }
 }

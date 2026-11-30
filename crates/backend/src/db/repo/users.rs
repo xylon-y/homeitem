@@ -274,8 +274,16 @@ pub fn register_with_invitation(
         insert(conn, &user_id, name, email, Some(hash), &group_id, GroupRole::Owner, true)?;
         group_id
     } else {
-        let (inv_id, inv_group, inv_role) = super::groups::find_invitation(conn, token)?
-            .ok_or_else(|| AppError::BadRequest("邀请令牌无效或已过期".into()))?;
+        let (inv_id, inv_group, inv_role, inv_email) =
+            super::groups::find_invitation(conn, token)?
+                .ok_or_else(|| AppError::BadRequest("邀请令牌无效或已过期".into()))?;
+        // An invitation addressed to a specific email is bound to it: a
+        // forwarded token must not grant membership to a different identity.
+        if let Some(expected) = inv_email {
+            if expected.trim().to_ascii_lowercase() != email.trim().to_ascii_lowercase() {
+                return Err(AppError::Forbidden("邀请令牌与注册邮箱不匹配".into()));
+            }
+        }
         // Consume atomically before inserting so a concurrent registration
         // cannot reuse the same invitation token.
         if !super::groups::consume_invitation(conn, &inv_id)? {
@@ -399,6 +407,45 @@ mod tests {
     }
 
     #[test]
+    fn invitation_is_bound_to_email() {
+        let conn = mem_conn();
+        conn.execute(
+            "INSERT INTO groups (id, name, currency, created_at, updated_at)
+             VALUES ('g1', 'Home', 'CNY', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        super::super::groups::create_invitation(
+            &conn,
+            "inv1",
+            "g1",
+            "bound-token",
+            GroupRole::User,
+            Some("Alice@Example.com"),
+            None,
+        )
+        .unwrap();
+        // Case-insensitive match succeeds.
+        let ok = register_with_invitation(&conn, false, "Alice", "alice@example.com", "hash", "bound-token");
+        assert!(ok.is_ok());
+        // A forwarded token used by a different email is rejected, and the
+        // token is not consumed by the failed attempt.
+        super::super::groups::create_invitation(
+            &conn,
+            "inv2",
+            "g1",
+            "bound-token-2",
+            GroupRole::Owner,
+            Some("alice@example.com"),
+            None,
+        )
+        .unwrap();
+        let bad = register_with_invitation(&conn, false, "Bob", "bob@example.com", "hash", "bound-token-2");
+        assert!(bad.is_err());
+        assert!(super::super::groups::find_invitation(&conn, "bound-token-2").unwrap().is_some());
+    }
+
+    #[test]
     fn invitation_consumption_is_atomic() {
         let conn = mem_conn();
         conn.execute(
@@ -408,9 +455,10 @@ mod tests {
         )
         .unwrap();
         super::super::groups::create_invitation(&conn, "inv1", "g1", "tok123", GroupRole::User, None, Some("2027-01-02T00:00:00Z")).unwrap();
-        let (id, gid, role) = super::super::groups::find_invitation(&conn, "tok123").unwrap().unwrap();
+        let (id, gid, role, email) = super::super::groups::find_invitation(&conn, "tok123").unwrap().unwrap();
         assert_eq!(gid, "g1");
         assert!(matches!(role, GroupRole::User));
+        assert_eq!(email, None);
         assert!(super::super::groups::consume_invitation(&conn, &id).unwrap());
         assert!(!super::super::groups::consume_invitation(&conn, &id).unwrap());
         assert!(super::super::groups::find_invitation(&conn, "tok123").unwrap().is_none());

@@ -27,7 +27,7 @@ fn build_csv(rows: &[ExportRow]) -> AppResult<Vec<u8>> {
     // Collect all custom field names so every row has the same columns.
     let mut field_names: Vec<String> = Vec::new();
     for row in rows {
-        for (name, _) in &row.fields {
+        for (name, _, _) in &row.fields {
             if !field_names.contains(name) {
                 field_names.push(name.clone());
             }
@@ -37,15 +37,20 @@ fn build_csv(rows: &[ExportRow]) -> AppResult<Vec<u8>> {
 
     let mut wtr = csv::WriterBuilder::new().from_writer(Vec::new());
     let mut header: Vec<String> = STD_COLS.iter().map(|s| s.to_string()).collect();
-    header.extend(field_names.iter().map(|n| format!("HB.field.{n}")));
+    // Emit a companion `#type` column per field so number/boolean/time
+    // values are not flattened to text on a round-trip.
+    for name in &field_names {
+        header.push(format!("HB.field.{name}"));
+        header.push(format!("HB.field.{name}#type"));
+    }
     wtr.write_record(&header)
         .map_err(|e| AppError::Internal(format!("csv header: {e}")))?;
 
     for row in rows {
-        let fields: std::collections::HashMap<&str, &str> = row
+        let fields: std::collections::HashMap<&str, (&str, &str)> = row
             .fields
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .map(|(k, t, v)| (k.as_str(), (t.as_str(), v.as_str())))
             .collect();
         let mut rec: Vec<String> = vec![
             if row.import_ref.is_empty() { row.id.clone() } else { row.import_ref.clone() },
@@ -73,7 +78,16 @@ fn build_csv(rows: &[ExportRow]) -> AppResult<Vec<u8>> {
             row.tags.join(","),
         ];
         for name in &field_names {
-            rec.push(fields.get(name.as_str()).copied().unwrap_or("").to_string());
+            match fields.get(name.as_str()) {
+                Some((kind, value)) => {
+                    rec.push((*value).to_string());
+                    rec.push((*kind).to_string());
+                }
+                None => {
+                    rec.push(String::new());
+                    rec.push(String::new());
+                }
+            }
         }
         wtr.write_record(&rec)
             .map_err(|e| AppError::Internal(format!("csv row: {e}")))?;
@@ -156,6 +170,10 @@ fn parse_asset_id(s: &str) -> i64 {
 
 /// Parse CSV/TSV bytes into import rows. Returns (rows, warnings).
 fn parse_rows(bytes: &[u8]) -> AppResult<(Vec<ImportRow>, Vec<String>)> {
+    // Excel's "CSV UTF-8" export prefixes a BOM; without stripping it the
+    // first header (`HB.import_ref`) never matches and upsert silently turns
+    // into duplicate inserts on every re-import.
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
     let delim = detect_delimiter(bytes);
     let mut rdr = csv::ReaderBuilder::new()
         .delimiter(delim)
@@ -165,7 +183,9 @@ fn parse_rows(bytes: &[u8]) -> AppResult<(Vec<ImportRow>, Vec<String>)> {
         .headers()
         .map_err(|e| AppError::BadRequest(format!("CSV 表头解析失败: {e}")))?
         .iter()
-        .map(|s| s.trim().to_string())
+        // Rust's `trim()` does not remove U+FEFF, so strip it explicitly as
+        // a fallback for files where the BOM survived an earlier transform.
+        .map(|s| s.trim().trim_start_matches('\u{FEFF}').trim().to_string())
         .collect::<Vec<_>>();
 
     let mut rows = Vec::new();
@@ -173,6 +193,7 @@ fn parse_rows(bytes: &[u8]) -> AppResult<(Vec<ImportRow>, Vec<String>)> {
     for (idx, record) in rdr.records().enumerate() {
         let record = record.map_err(|e| AppError::BadRequest(format!("第 {} 行解析失败: {e}", idx + 2)))?;
         let mut row = ImportRow::default();
+        let mut field_types: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         for (col, value) in headers.iter().zip(record.iter()) {
             let v = value.trim();
             match col.as_str() {
@@ -202,12 +223,24 @@ fn parse_rows(bytes: &[u8]) -> AppResult<(Vec<ImportRow>, Vec<String>)> {
                     row.tags = v.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
                 }
                 _ if col.starts_with("HB.field.") => {
-                    let name = col.trim_start_matches("HB.field.").trim();
-                    if !name.is_empty() && !v.is_empty() {
-                        row.fields.push((name.to_string(), v.to_string()));
+                    let rest = col.trim_start_matches("HB.field.").trim();
+                    if let Some(name) = rest.strip_suffix("#type") {
+                        // Companion type column exported by `build_csv`.
+                        field_types.insert(name.trim().to_string(), v.to_ascii_lowercase());
+                    } else if !rest.is_empty() && !v.is_empty() {
+                        row.fields.push((rest.to_string(), "text".to_string(), v.to_string()));
                     }
                 }
                 _ => {}
+            }
+        }
+        // `#type` may appear after the value column, so apply hints in a
+        // second pass. Unknown types fall back to text.
+        for field in &mut row.fields {
+            if let Some(kind) = field_types.get(&field.0) {
+                if matches!(kind.as_str(), "text" | "number" | "boolean" | "time") {
+                    field.1 = kind.clone();
+                }
             }
         }
         if row.name.trim().is_empty() {
@@ -218,6 +251,9 @@ fn parse_rows(bytes: &[u8]) -> AppResult<(Vec<ImportRow>, Vec<String>)> {
             row.quantity = 1.0;
         }
         rows.push(row);
+    }
+    if !rows.is_empty() && rows.iter().all(|r| r.import_ref.is_empty()) {
+        warnings.push("未检测到 HB.import_ref：重复导入会新建物品而不是更新".into());
     }
     Ok((rows, warnings))
 }
@@ -345,7 +381,16 @@ mod tests {
         assert_eq!(rows[0].tags, vec!["laptop"]);
         assert_eq!(rows[0].purchase_date.as_deref(), Some("2025-06-15T00:00:00+00:00"));
         assert_eq!(rows[0].fields[0].0, "Serial Number");
-        assert_eq!(rows[0].fields[0].1, "SN123");
+        assert_eq!(rows[0].fields[0].2, "SN123");
+    }
+
+    #[test]
+    fn parse_csv_with_utf8_bom() {
+        let csv = b"\xEF\xBB\xBFHB.import_ref,HB.name\nref-1,MacBook\n";
+        let (rows, warnings) = parse_rows(csv).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].import_ref, "ref-1");
+        assert!(warnings.is_empty());
     }
 
     #[test]
@@ -362,7 +407,17 @@ mod tests {
         let (rows, warnings) = parse_rows(csv).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "Named");
-        assert_eq!(warnings.len(), 1);
+        assert!(warnings.iter().any(|w| w.contains("缺少 HB.name")));
+    }
+
+    #[test]
+    fn parses_field_type_hints() {
+        let csv = b"HB.name,HB.field.Count,HB.field.Count#type,HB.field.Active,HB.field.Active#type\nX,0,number,false,boolean\n";
+        let (rows, _) = parse_rows(csv).unwrap();
+        assert_eq!(rows[0].fields[0].1, "number");
+        assert_eq!(rows[0].fields[0].2, "0");
+        assert_eq!(rows[0].fields[1].1, "boolean");
+        assert_eq!(rows[0].fields[1].2, "false");
     }
 
     #[test]

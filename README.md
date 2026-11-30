@@ -22,24 +22,28 @@
 - 物品新建 / 编辑 / 详情 / 删除 / 复制 / 归档，完整前端操作界面
 - 自定义物品类型（entity types，含 CRUD 界面）
 - 标签（含嵌套父子标签，含 CRUD 界面）
-- 自定义字段
-- 附件上传（multipart），照片自动设为主图，画廊展示与删除，媒体链接支持 7 天媒体令牌
+- 自定义字段：物品表单内可增删改，支持 `text` / `number` / `boolean` / `time` 四种类型
+- 附件上传（multipart），照片自动设为主图，画廊展示与删除，媒体链接支持 7 天媒体令牌；上传按扩展名做 MIME 白名单校验，下载固定安全 MIME 并强制 `nosniff`
 - 保养/维护记录（scheduled / completed，含独立管理页面）
-- 搜索与筛选：全文（名称/序列号/备注等）、标签、类型、位置、仅带照片、低库存、排序分页
+- 搜索与筛选：多关键词 AND 全文搜索（名称/序列号/备注/标签名/自定义字段值），标签（含子标签展开）、类型、位置（按有效位置，含继承）、仅带照片、低库存、排序分页。字段值精确过滤（`fields` 参数）尚未实现，仍为契约预留
 - **CSV / TSV 导入导出**（与上游 HomeBox 的 `HB.*` 列格式兼容）：
-  - 导出：一键下载全部物品，含 `HB.import_ref`、`HB.location`、`HB.label`、`HB.field.*` 自定义字段
-  - 导入：自动识别 CSV/TSV 分隔符，支持预览、按 `HB.import_ref` 去重更新（upsert）、`HB.location` 嵌套路径（如 `Home / Office / Desk`）自动建层级、标签自动创建
+  - 导出：一键下载全部物品，含 `HB.import_ref`、`HB.location`、`HB.label`、`HB.field.*` 自定义字段；位置导出为完整层级路径，字段额外输出 `HB.field.<名称>#type` 以保留 `number` / `boolean` / `time` 类型（含 `0`、`false`）
+  - 导入：自动识别 CSV/TSV 分隔符与 UTF-8 BOM，支持预览、按 `HB.import_ref` 去重更新（upsert）、`HB.location` 嵌套路径（如 `Home / Office / Desk`）自动建层级、标签自动创建；重新导入会整体替换自定义字段（不含字段列时清空旧字段）
   - 接口：`GET /entities/export`、`POST /entities/import`、`POST /entities/import/preview`
 
 ### 提醒与统计
 - 到期提醒：保修到期 / 自定义提醒 / 保养计划 / 库存不足（低库存阈值），聚合页展示
-- 通知器管理（CRUD + 测试发送）：SMTP 邮件推送，后台定时扫描，按 (通知器, 物品, 日期) 去重
+- 通知器管理（CRUD + 测试发送）：仅 owner 可管理；SMTP 邮件推送，后台定时扫描，按 (通知器, 物品, 日期) 原子占位去重。Webhook 通知器未实现，创建/更新会返回 400（界面不提供该选项）
 - 统计：物品总数 / 资产总值 / 按位置汇总 / 按标签汇总 / 采购时间线图表
 
 ### 账号与协作
 - 账号密码登录（Argon2id，支持用户名或邮箱），保持登录 30 天，邀请码注册页
 - 密码修改后自动撤销所有旧令牌（token version 机制）
 - 多租户组：组内成员角色（user / owner），成员管理、邀请令牌、组设置界面
+
+### 暂未实现的上游能力
+
+API Key、物品/标签模板、标签打印、二维码/AR、密码重置、ZIP 全量备份恢复、外部 URL 附件、搜索 Facet、Webhook 通知器。邀请令牌支持绑定邮箱（注册邮箱必须匹配）；JWT 存于 localStorage，媒体令牌有效期 7 天。
 
 ## CSV 导入格式
 
@@ -52,6 +56,7 @@
 | `HB.location` | 位置路径，支持 `Home / Office / Desk` 嵌套自动创建 |
 | `HB.label` | 标签，逗号分隔，可引用已有或新建 |
 | `HB.field.名称` | 自定义字段，如 `HB.field.Serial Number` |
+| `HB.field.名称#type` | 字段类型提示：`text`（默认）/ `number` / `boolean` / `time`；由本项目的导出器生成 |
 | `HB.quantity` / `HB.min_quantity` | 数量 / 最低库存（数字） |
 | `HB.purchase_price` / `HB.purchase_time` | 购价 / 购买日期（`YYYY-MM-DD`） |
 | `HB.serial_number` / `HB.model_number` / `HB.manufacturer` | 序列号 / 型号 / 厂商 |
@@ -120,7 +125,7 @@ docker-compose.yml
 
 ## API 概览
 
-前缀 /api/v1，JSON 线协议 camelCase。完整清单见 docs/DESIGN.md。
+前缀 /api/v1，JSON 线协议 camelCase。未匹配的 API 路径返回 JSON 404（不会被 SPA 兜底成 HTML）。完整清单见 docs/DESIGN.md。
 
 - GET /health  GET /status
 - POST /setup  POST /login  POST /register

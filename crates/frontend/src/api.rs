@@ -219,6 +219,71 @@ pub async fn entities(q: &str) -> Result<Page<EntitySummary>, ApiError> {
     get_json(&format!("/entities{suffix}")).await
 }
 
+/// Structured filters for `GET /entities`, encoded without hand-built strings.
+#[derive(Debug, Clone, Default)]
+pub struct EntityQuery {
+    pub q: String,
+    pub page: i64,
+    pub page_size: i64,
+    pub tag_ids: Vec<String>,
+    pub entity_type_ids: Vec<String>,
+    pub parent_ids: Vec<String>,
+    pub only_with_photo: bool,
+    pub low_stock: bool,
+    pub order_by: String,
+    pub order_direction: String,
+}
+
+impl EntityQuery {
+    /// Encode as a URL query string, percent-encoding every value.
+    pub fn to_query_string(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        let mut push = |key: &str, value: &str| {
+            parts.push(format!("{}={}", key, url_escape(value)));
+        };
+        if !self.q.is_empty() {
+            push("q", &self.q);
+        }
+        push("page", &self.page.max(1).to_string());
+        push("pageSize", &self.page_size.max(1).to_string());
+        if !self.tag_ids.is_empty() {
+            push("tags", &self.tag_ids.join(","));
+        }
+        if !self.entity_type_ids.is_empty() {
+            push("entityTypeIds", &self.entity_type_ids.join(","));
+        }
+        if !self.parent_ids.is_empty() {
+            push("parentIds", &self.parent_ids.join(","));
+        }
+        if self.only_with_photo {
+            push("onlyWithPhoto", "true");
+        }
+        if self.low_stock {
+            push("lowStock", "true");
+        }
+        if !self.order_by.is_empty() {
+            push("orderBy", &self.order_by);
+        }
+        if !self.order_direction.is_empty() {
+            push("orderDirection", &self.order_direction);
+        }
+        parts.join("&")
+    }
+}
+
+fn url_escape(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+pub async fn entities_query(query: &EntityQuery) -> Result<Page<EntitySummary>, ApiError> {
+    get_json(&format!("/entities?{}", query.to_query_string())).await
+}
+
 pub async fn entity(id: &str) -> Result<EntityOut, ApiError> { get_json(&format!("/entities/{id}")).await }
 
 pub async fn create_entity(req: &EntityCreate) -> Result<EntityOut, ApiError> {

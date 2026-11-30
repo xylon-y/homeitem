@@ -134,6 +134,53 @@ pub fn delete_type(conn: &Connection, group_id: &str, id: &str) -> AppResult<()>
     Ok(())
 }
 
+/// Idempotently ensure a group has default Location/Item types.
+///
+/// CSV import depends on these types. Users may delete the seeds before any
+/// entity references them, so import re-creates only the missing ones rather
+/// than surfacing `QueryReturnedNoRows` as an opaque 500.
+/// Returns `(location_type_id, item_type_id)`.
+pub fn ensure_default_types(conn: &Connection, group_id: &str) -> AppResult<(String, String)> {
+    let now = super::now();
+    let loc_id: Option<String> = query_optional(
+        conn,
+        "SELECT id FROM entity_types WHERE group_id = ?1 AND is_location = 1 ORDER BY created_at LIMIT 1",
+        &[&group_id],
+        |r| text(r, 0),
+    )?;
+    let loc_id = match loc_id {
+        Some(id) => id,
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO entity_types (id, group_id, name, description, icon, is_location, created_at, updated_at)
+                 VALUES (?1, ?2, 'Location', '位置', 'location_on', 1, ?3, ?3)",
+                params![id, group_id, now],
+            )?;
+            id
+        }
+    };
+    let item_id: Option<String> = query_optional(
+        conn,
+        "SELECT id FROM entity_types WHERE group_id = ?1 AND is_location = 0 ORDER BY created_at LIMIT 1",
+        &[&group_id],
+        |r| text(r, 0),
+    )?;
+    let item_id = match item_id {
+        Some(id) => id,
+        None => {
+            let id = uuid::Uuid::new_v4().to_string();
+            conn.execute(
+                "INSERT INTO entity_types (id, group_id, name, description, icon, is_location, created_at, updated_at)
+                 VALUES (?1, ?2, 'Item', '物品', 'inventory_2', 0, ?3, ?3)",
+                params![id, group_id, now],
+            )?;
+            id
+        }
+    };
+    Ok((loc_id, item_id))
+}
+
 /// Seed the default Location/Item types during setup. Returns (location_id, item_id).
 pub fn seed_defaults(conn: &Connection, group_id: &str) -> AppResult<(String, String)> {
     let now = super::now();

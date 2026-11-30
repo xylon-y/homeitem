@@ -10,7 +10,8 @@ use crate::auth::jwt::{validate, AuthUser};
 use crate::config::Config;
 use crate::db::with_read;
 
-/// Depot key under which the validated user is stored.
+/// Legacy string key kept for compatibility with external integrations.
+/// The auth user is now stored with `Depot::insert_typed` and read by type.
 pub const AUTH_KEY: &str = "homeitem.auth";
 
 /// Validate `Authorization: Bearer` on every API request under its mount.
@@ -84,7 +85,9 @@ impl Handler for AuthMiddleware {
             return;
         }
 
-        depot.insert(AUTH_KEY, auth);
+        // Store typed so `current_auth` / `get_typed` can read it back. The
+        // old string-key insert made typed reads always fail and panic.
+        depot.insert_typed(auth);
     }
 }
 
@@ -94,7 +97,7 @@ impl Handler for AuthMiddleware {
 /// Only when a handler outside the guarded router calls it - a programming
 /// error, not a runtime condition.
 pub fn current_auth(depot: &Depot) -> &AuthUser {
-    depot.obtain::<AuthUser>().expect("auth middleware must run first")
+    depot.get_typed::<AuthUser>().expect("auth middleware must run first")
 }
 
 #[cfg(test)]
@@ -104,5 +107,22 @@ mod tests {
     #[test]
     fn auth_key_is_stable() {
         assert_eq!(AUTH_KEY, "homeitem.auth");
+    }
+
+    #[test]
+    fn typed_depot_roundtrip() {
+        let auth = AuthUser {
+            user_id: "u1".into(),
+            group_id: "g1".into(),
+            role: common::GroupRole::User,
+            scope: common::TokenScope::User,
+            expires_at: chrono::Utc::now(),
+            token_version: 0,
+        };
+        let mut depot = Depot::new();
+        depot.insert_typed(auth);
+        let found = current_auth(&depot);
+        assert_eq!(found.user_id, "u1");
+        assert_eq!(found.group_id, "g1");
     }
 }

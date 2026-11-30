@@ -298,12 +298,15 @@ pub struct TagUpdate {
 pub struct EntityFieldData {
     pub id: String,
     pub name: String,
-    /// "text" | "number" | "boolean"
+    /// "text" | "number" | "boolean" | "time"
     #[serde(rename = "type")]
     pub kind: String,
     pub text_value: String,
     pub number_value: f64,
     pub boolean_value: bool,
+    /// ISO-8601 value for `type = "time"` (e.g. "2026-06-15T09:30").
+    #[serde(default)]
+    pub time_value: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +395,9 @@ pub struct EntityCreate {
     pub min_quantity: f64,
     #[serde(default)]
     pub tag_ids: Vec<String>,
+    /// Custom fields created together with the item.
+    #[serde(default)]
+    pub fields: Vec<EntityFieldData>,
     #[serde(default)]
     pub manufacturer: String,
     #[serde(default)]

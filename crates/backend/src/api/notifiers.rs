@@ -3,12 +3,34 @@
 use salvo::writing::Json;
 
 use common::dto::{NotifierCreate, NotifierOut, NotifierTest, NotifierUpdate};
+use common::GroupRole;
 
 use crate::auth::guard::{json_body, require_user};
+use crate::auth::jwt::AuthUser;
 use crate::db::repo::notifiers as repo;
 use crate::db::{with_read, with_write};
 use crate::error::{AppError, AppResult};
 use crate::router;
+
+/// Webhook delivery is not implemented; reject it at the boundary so users
+/// never get a "saved but silently ignored" notifier.
+fn ensure_supported_kind(kind: &common::dto::NotifierKind) -> AppResult<()> {
+    match kind {
+        common::dto::NotifierKind::Email => Ok(()),
+        common::dto::NotifierKind::Webhook => Err(AppError::BadRequest(
+            "暂不支持 Webhook 通知器，请使用邮件通知器".into(),
+        )),
+    }
+}
+
+/// Only group owners may manage notification targets.
+fn require_owner(auth: &AuthUser) -> AppResult<()> {
+    if auth.role == GroupRole::Owner {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden("需要组管理员权限".into()))
+    }
+}
 
 /// GET /api/v1/notifiers.
 #[salvo::handler]
@@ -19,6 +41,7 @@ pub async fn list(
     let pool = router::pool(depot);
     let config = router::config(depot);
     let auth = require_user(req, config)?;
+    require_owner(&auth)?;
     let gid = auth.group_id.clone();
     let out = with_read(pool, move |conn| repo::list_notifiers(conn, &gid)).await?;
     Ok(Json(out))
@@ -33,7 +56,9 @@ pub async fn create(
     let pool = router::pool(depot);
     let config = router::config(depot);
     let auth = require_user(req, config)?;
+    require_owner(&auth)?;
     let body: NotifierCreate = json_body(req).await?;
+    ensure_supported_kind(&body.kind)?;
     let gid = auth.group_id.clone();
     let out = with_write(pool, move |conn| {
         let id = repo::create_notifier(conn, &gid, &body)?;
@@ -53,8 +78,10 @@ pub async fn update(
     let pool = router::pool(depot);
     let config = router::config(depot);
     let auth = require_user(req, config)?;
+    require_owner(&auth)?;
     let id = req.param::<String>("id").unwrap_or_default();
     let body: NotifierUpdate = json_body(req).await?;
+    ensure_supported_kind(&body.kind)?;
     let (gid, id2) = (auth.group_id.clone(), id.clone());
     let out = with_write(pool, move |conn| {
         repo::update_notifier(conn, &gid, &id2, &body)?;
@@ -74,6 +101,7 @@ pub async fn delete(
     let pool = router::pool(depot);
     let config = router::config(depot);
     let auth = require_user(req, config)?;
+    require_owner(&auth)?;
     let id = req.param::<String>("id").unwrap_or_default();
     let (gid, id2) = (auth.group_id.clone(), id.clone());
     with_write(pool, move |conn| repo::delete_notifier(conn, &gid, &id2)).await?;
@@ -89,6 +117,7 @@ pub async fn test(
     let pool = router::pool(depot);
     let config = router::config(depot).clone();
     let auth = require_user(req, &config)?;
+    require_owner(&auth)?;
     let id = req.param::<String>("id").unwrap_or_default();
     let body: NotifierTest = json_body(req).await.unwrap_or_default();
     let gid = auth.group_id.clone();

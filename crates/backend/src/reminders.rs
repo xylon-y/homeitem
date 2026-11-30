@@ -80,10 +80,12 @@ async fn scan_group(pool: &Pool, config: &Config, group_id: &str) -> AppResult<u
             if !notifier.kinds.contains(&item.kind) {
                 continue;
             }
+            // Claim the dedupe slot atomically BEFORE sending. The unique
+            // index makes this a lock: only one concurrent scanner wins.
             let nid = notifier.id.clone();
             let key = dedupe.clone();
-            let already = with_write(pool, move |conn| notifiers::already_sent(conn, &nid, &key)).await?;
-            if already {
+            let claimed = with_write(pool, move |conn| notifiers::try_claim_send(conn, &nid, &key)).await?;
+            if !claimed {
                 continue;
             }
             let delivered = match (&notifier.kind, &mailer) {
@@ -121,10 +123,13 @@ async fn scan_group(pool: &Pool, config: &Config, group_id: &str) -> AppResult<u
                     ok_any
                 }
                 (common::dto::NotifierKind::Webhook, _) => {
-                    tracing::warn!(
+                    // Webhooks are rejected by the API on create/update, so
+                    // this branch only handles legacy rows. Report loudly
+                    // instead of silently dropping the notification.
+                    tracing::error!(
                         notifier = %notifier.id,
                         target = %notifier.target,
-                        "webhook notifier is not implemented; skipping"
+                        "webhook notifications are unsupported; notifier ignored"
                     );
                     false
                 }
@@ -135,6 +140,12 @@ async fn scan_group(pool: &Pool, config: &Config, group_id: &str) -> AppResult<u
                 let key = dedupe.clone();
                 with_write(pool, move |conn| notifiers::record_send(conn, &nid, &key)).await?;
                 sent += 1;
+            } else {
+                // No notification was delivered: drop the placeholder so a
+                // later scan can retry instead of silently losing the reminder.
+                let nid = notifier.id.clone();
+                let key = dedupe.clone();
+                with_write(pool, move |conn| notifiers::release_claim(conn, &nid, &key)).await?;
             }
         }
     }

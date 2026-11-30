@@ -210,11 +210,10 @@ pub fn NotifiersPage() -> impl IntoView {
                     <span>"类型"</span>
                     <select bind:value=kind>
                         <option value="email">"邮件"</option>
-                        <option value="webhook">"Webhook"</option>
                     </select>
                 </label>
                 <label class="field">
-                    <span>"目标（邮箱地址或 URL）"</span>
+                    <span>"目标（邮箱地址）"</span>
                     <input type="text" bind:value=target required />
                 </label>
                 <label class="field checkbox">

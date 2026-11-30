@@ -1,7 +1,9 @@
 //! Request guards: extract and validate tokens from headers/query.
 
 use common::TokenScope;
-use salvo::http::{Request, StatusError};
+use salvo::http::{Request, StatusCode, StatusError};
+use salvo::prelude::Response;
+use salvo::writing::Json;
 
 use super::jwt::{validate, AuthUser};
 use crate::config::Config;
@@ -57,11 +59,25 @@ pub fn api_not_found() -> StatusError {
     StatusError::not_found().brief("接口不存在")
 }
 
+/// Write the JSON 404 body shared by the router catcher and the static router.
+pub fn write_api_not_found(res: &mut Response) {
+    res.status_code(StatusCode::NOT_FOUND);
+    res.render(Json(serde_json::json!({
+        "error": "接口不存在",
+        "code": "NOT_FOUND",
+    })));
+}
+
+/// Handler for unmatched `/api/v1/**` paths. Returns a JSON 404 so clients
+/// never mistake the SPA's `index.html` (HTTP 200) for an API response.
+#[salvo::handler]
+pub async fn api_not_found_handler(res: &mut Response) {
+    write_api_not_found(res);
+}
+
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn bearer_prefix_parses_case_insensitively() {
         assert!(has_bearer_prefix("Bearer abc"));

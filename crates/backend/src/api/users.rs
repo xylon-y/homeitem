@@ -189,13 +189,20 @@ pub async fn register(
     // Validate the registration gate BEFORE spending CPU on Argon2 hashing:
     // otherwise a closed instance can be DoS'd with high-cost hash requests.
     let gate_token = token.clone();
+    let gate_email = email.clone();
     let gate_ok = with_read(pool, move |conn| {
         if gate_token.trim().is_empty() {
             Ok(open)
         } else {
-            Ok(crate::db::repo::groups::find_invitation(conn, &gate_token)
-                .map(|v| v.is_some())
-                .unwrap_or(false))
+            // Check the token AND its email binding before Argon2 hashing.
+            let valid = match crate::db::repo::groups::find_invitation(conn, &gate_token) {
+                Ok(Some((_, _, _, expected))) => match expected {
+                    Some(e) => e.trim().eq_ignore_ascii_case(gate_email.trim()),
+                    None => true,
+                },
+                _ => false,
+            };
+            Ok(valid)
         }
     })
     .await?;
