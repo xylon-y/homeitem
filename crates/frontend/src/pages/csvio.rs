@@ -125,7 +125,7 @@ pub fn CsvPage() -> impl IntoView {
                 </p>
                 {move || export_notice.get().map(|msg| view! { <p class="success">{msg}</p> })}
                 <p class="muted">
-                    "包含列：importRef（去重标识）、name、quantity、location（位置路径）、label（多个标签）、"
+                    "包含列：importRef（去重标识）、name、quantity、location（位置路径）、tags（分号分隔多个标签）、"
                     "purchasePrice、purchaseDate、manufacturer、modelNumber、serialNumber、notes，"
                     "以及实体自定义字段（HB.* 前缀）。"
                 </p>
@@ -135,7 +135,8 @@ pub fn CsvPage() -> impl IntoView {
                 <h2>"导入"</h2>
                 <p class="muted">
                     "支持 CSV 与 TSV 文件（自动识别分隔符）。使用 HB.import_ref 可去重更新已有物品；"
-                    "HB.location 支持 `Home / Office / Desk` 嵌套路径；HB.label 逗号分隔多个标签。"
+                    "HB.location 支持 `Home / Office / Desk` 嵌套路径；标签列接受 HB.tags / HB.labels / HB.label，"
+                    "分号或逗号分隔；日期列接受 2025-06-15、06/15/2025、2025/06/15 与 RFC3339。"
                 </p>
                 <div class="form-card">
                     <label>

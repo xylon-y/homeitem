@@ -3,7 +3,7 @@
 use common::dto::{
     EntityTypeCreate, EntityTypeOut, EntityTypeUpdate, TagCreate, TagOut, TagSummary, TagUpdate,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{bool_sql, from_bool, query_all, query_optional, text, ts_or_epoch};
 use crate::error::{AppError, AppResult};
@@ -301,6 +301,59 @@ pub fn find_tag(conn: &Connection, group_id: &str, id: &str) -> AppResult<Option
     )
 }
 
+/// Reject a tag parent that belongs to another group, is the tag itself, or
+/// sits on the tag's own parent chain (cycle guard, mirrors the entity-side
+/// `validate_parent_no_cycle` walk in `entities.rs`).
+///
+/// # Errors
+/// `Validation` when the parent reference is illegal.
+fn validate_tag_parent(
+    conn: &Connection,
+    group_id: &str,
+    self_id: Option<&str>,
+    parent_id: Option<&str>,
+) -> AppResult<()> {
+    let Some(parent) = parent_id else {
+        return Ok(());
+    };
+    if Some(parent) == self_id {
+        return Err(AppError::Validation("标签上级不能是自身".into()));
+    }
+    // The parent must live in the same group.
+    let parent_group: Option<String> = conn
+        .query_row(
+            "SELECT group_id FROM tags WHERE id = ?1",
+            params![parent],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if parent_group.as_deref() != Some(group_id) {
+        return Err(AppError::Validation("标签上级不存在".into()));
+    }
+    // Walk up the parent chain; landing back on `self_id` means a cycle.
+    if let Some(id) = self_id {
+        let mut cur = parent.to_string();
+        for _ in 0..128 {
+            if cur == id {
+                return Err(AppError::Validation("标签层级不能形成循环".into()));
+            }
+            let next: Option<String> = conn
+                .query_row(
+                    "SELECT parent_id FROM tags WHERE id = ?1 AND group_id = ?2",
+                    params![cur, group_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            match next {
+                Some(n) => cur = n,
+                None => return Ok(()),
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Create a tag; returns its id.
 pub fn create_tag(conn: &Connection, group_id: &str, id: &str, req: &TagCreate) -> AppResult<()> {
     let now = super::now();
@@ -312,6 +365,7 @@ pub fn create_tag(conn: &Connection, group_id: &str, id: &str, req: &TagCreate) 
     if dup > 0 {
         return Err(AppError::Conflict(format!("标签已存在: {}", req.name)));
     }
+    validate_tag_parent(conn, group_id, Some(id), req.parent_id.as_deref())?;
     conn.execute(
         "INSERT INTO tags (id, group_id, name, description, color, icon, parent_id, created_at, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
@@ -328,6 +382,7 @@ pub fn update_tag(
     req: &TagUpdate,
 ) -> AppResult<()> {
     let now = super::now();
+    validate_tag_parent(conn, group_id, Some(id), req.parent_id.as_deref())?;
     let n = conn.execute(
         "UPDATE tags SET name = ?1, description = ?2, color = ?3, icon = ?4, parent_id = ?5, updated_at = ?6
           WHERE id = ?7 AND group_id = ?8",
@@ -473,5 +528,55 @@ mod tests {
         update_tag(&conn, "g1", "t1", &TagUpdate { name: "电子2".into(), ..Default::default() }).unwrap();
         delete_tag(&conn, "g1", "t1").unwrap();
         assert!(find_tag(&conn, "g1", "t2").unwrap().unwrap().parent_id.is_none());
+    }
+
+    #[test]
+    fn tag_parent_from_other_group_is_rejected() {
+        let conn = mem_conn();
+        conn.execute(
+            "INSERT INTO groups (id, name, currency, created_at, updated_at)
+             VALUES ('g2', 'Other', 'CNY', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        create_tag(&conn, "g2", "t-foreign", &TagCreate { name: "外地".into(), ..Default::default() }).unwrap();
+        let req = TagCreate { name: "本地".into(), parent_id: Some("t-foreign".into()), ..Default::default() };
+        let err = create_tag(&conn, "g1", "t-local", &req).unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+    }
+
+    #[test]
+    fn tag_self_reference_is_rejected() {
+        let conn = mem_conn();
+        let req = TagCreate { name: "自环".into(), parent_id: Some("t-self".into()), ..Default::default() };
+        let err = create_tag(&conn, "g1", "t-self", &req).unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        // update 路径同样拒绝自引用。
+        create_tag(&conn, "g1", "t-ok", &TagCreate { name: "正常".into(), ..Default::default() }).unwrap();
+        let upd = TagUpdate { name: "正常2".into(), parent_id: Some("t-ok".into()), ..Default::default() };
+        let err = update_tag(&conn, "g1", "t-ok", &upd).unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+    }
+
+    #[test]
+    fn tag_two_node_cycle_is_rejected() {
+        let conn = mem_conn();
+        create_tag(&conn, "g1", "t-a", &TagCreate { name: "甲".into(), ..Default::default() }).unwrap();
+        create_tag(
+            &conn,
+            "g1",
+            "t-b",
+            &TagCreate { name: "乙".into(), parent_id: Some("t-a".into()), ..Default::default() },
+        )
+        .unwrap();
+        // t-a 挂到自己的孩子 t-b 下会构成 A→B→A 环。
+        let upd = TagUpdate { name: "甲".into(), parent_id: Some("t-b".into()), ..Default::default() };
+        let err = update_tag(&conn, "g1", "t-a", &upd).unwrap_err();
+        assert!(matches!(err, AppError::Validation(_)), "{err:?}");
+        // 无关的合法父级仍然通过。
+        create_tag(&conn, "g1", "t-c", &TagCreate { name: "丙".into(), ..Default::default() }).unwrap();
+        let ok = TagUpdate { name: "甲".into(), parent_id: Some("t-c".into()), ..Default::default() };
+        update_tag(&conn, "g1", "t-a", &ok).unwrap();
+        assert_eq!(find_tag(&conn, "g1", "t-a").unwrap().unwrap().parent_id.as_deref(), Some("t-c"));
     }
 }

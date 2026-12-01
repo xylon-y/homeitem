@@ -170,7 +170,10 @@ pub async fn delete_entity(depot: &mut salvo::Depot, req: &mut salvo::Request) -
     let gid = auth.group_id.clone();
     let files = with_write(pool, move |conn| repo::delete(conn, &gid, &id)).await?;
     for rel in files {
-        let full = std::path::Path::new(&config.upload_dir).join(&rel);
+        // Path-traversal guard shared with the attachment handlers: the
+        // relative path comes from the DB, but resolve it through safe_join
+        // so a tampered row cannot escape the upload dir.
+        let full = crate::db::safe_join(&config.upload_dir, &rel)?;
         if full.exists() {
             let _ = std::fs::remove_file(&full);
         }

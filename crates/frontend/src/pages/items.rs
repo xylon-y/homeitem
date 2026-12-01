@@ -812,6 +812,11 @@ pub fn ItemDetailPage() -> impl IntoView {
                                     }>"删除"</button>
                                     <button type="button" on:click=move |_| {
                                         let eid = eid_patch.clone();
+                                        // 注：后端 EntityPatch 的 parentId/locationId 已支持
+                                        // 三层语义（缺省=未触碰、null=清除、带值=设置，
+                                        // serde double_option）。前端暂无「清空引用」的
+                                        // PATCH 控件——编辑表单清空位置走 PUT 全量更新；
+                                        // 若未来在此发送 {"parentId": null} 即可清除上级。
                                         spawn_local(async move {
                                             match api::patch_entity(
                                                 &eid,

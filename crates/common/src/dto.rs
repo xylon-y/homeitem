@@ -1,7 +1,7 @@
 //! JSON DTOs for every REST endpoint (camelCase on the wire).
 
 use chrono::{DateTime, Utc};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::GroupRole;
 
@@ -476,18 +476,38 @@ pub struct EntityUpdate {
     pub fields: Vec<EntityFieldData>,
 }
 
+/// PATCH 三层语义的反序列化辅助（社区通行的 serde double_option 惯用法）。
+///
+/// `Option<Option<T>>` 字段裸用 serde 时，JSON `null` 会落进外层 `None`
+/// （= 未触碰），`Some(None)`（= 清除）分支永远不可达。包一层后语义为：
+///
+/// - 字段缺失 → `#[serde(default)]` 兜底，外层 `None`（未触碰）；
+/// - 显式 `null` → `Some(None)`（清除引用）；
+/// - 带值 → `Some(Some(v))`（设置引用）。
+pub fn double_option<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Deserialize::deserialize(d).map(Some)
+}
+
 /// Partial update (mirrors upstream EntityPatch).
+///
+/// `parentId` / `locationId` 使用 double_option 三层语义：
+/// 缺字段 = 未触碰，`null` = 清除引用，字符串 = 设置引用。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub entity_type_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "double_option")]
     pub parent_id: Option<Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "double_option")]
     pub location_id: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantity: Option<f64>,
+    /// 整体替换标签集合：缺字段 = 未触碰，`[]` / `null` = 清空全部标签。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -760,5 +780,45 @@ mod tests {
         .unwrap();
         assert!(s.contains("parentId"), "{s}");
         assert!(s.contains("itemId") || !s.contains("itemCount"), "{s}");
+    }
+
+    #[test]
+    fn patch_missing_field_means_untouched() {
+        let v: EntityPatch = serde_json::from_str(r#"{"quantity": 2.0}"#).unwrap();
+        assert!(v.parent_id.is_none(), "缺字段必须是外层 None（未触碰）");
+        assert!(v.location_id.is_none());
+        assert!(v.tag_ids.is_none());
+        assert_eq!(v.quantity, Some(2.0));
+    }
+
+    #[test]
+    fn patch_explicit_null_means_clear() {
+        let v: EntityPatch =
+            serde_json::from_str(r#"{"parentId": null, "locationId": null}"#).unwrap();
+        assert_eq!(v.parent_id, Some(None), "显式 null 必须是 Some(None)（清除）");
+        assert_eq!(v.location_id, Some(None));
+    }
+
+    #[test]
+    fn patch_value_means_set() {
+        let v: EntityPatch =
+            serde_json::from_str(r#"{"parentId": "p1", "locationId": "l1", "tagIds": ["t1"]}"#)
+                .unwrap();
+        assert_eq!(v.parent_id, Some(Some("p1".into())));
+        assert_eq!(v.location_id, Some(Some("l1".into())));
+        assert_eq!(v.tag_ids, Some(vec!["t1".to_string()]));
+    }
+
+    #[test]
+    fn patch_empty_tag_list_means_clear() {
+        let v: EntityPatch = serde_json::from_str(r#"{"tagIds": []}"#).unwrap();
+        assert_eq!(v.tag_ids, Some(Vec::new()), "空数组 = 清空标签集合");
+    }
+
+    #[test]
+    fn patch_serializes_none_layers_as_absent() {
+        let s = serde_json::to_string(&EntityPatch::default()).unwrap();
+        assert!(!s.contains("parentId"), "未触碰的引用不得出现在线上载荷: {s}");
+        assert!(!s.contains("locationId"), "{s}");
     }
 }

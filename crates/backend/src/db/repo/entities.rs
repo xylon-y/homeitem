@@ -731,6 +731,11 @@ pub fn field_values(conn: &Connection, group_id: &str, name: &str) -> AppResult<
 }
 
 /// Find an entity by its import_ref inside a group (for CSV upsert).
+///
+/// Fallback: when the ref does not match any row, retry by primary id.
+/// This upgrades legacy rows whose `import_ref` column is still empty —
+/// their id was exported as `HB.import_ref` and now re-imports as an
+/// update instead of a duplicate create.
 pub fn find_by_import_ref(
     conn: &Connection,
     group_id: &str,
@@ -739,9 +744,18 @@ pub fn find_by_import_ref(
     if import_ref.is_empty() {
         return Ok(None);
     }
-    query_optional(
+    let by_ref: Option<String> = query_optional(
         conn,
         "SELECT id FROM entities WHERE group_id = ?1 AND import_ref = ?2 LIMIT 1",
+        &[&group_id, &import_ref],
+        |r| text(r, 0),
+    )?;
+    if by_ref.is_some() {
+        return Ok(by_ref);
+    }
+    query_optional(
+        conn,
+        "SELECT id FROM entities WHERE group_id = ?1 AND id = ?2 LIMIT 1",
         &[&group_id, &import_ref],
         |r| text(r, 0),
     )
@@ -757,6 +771,11 @@ pub fn set_import_ref(conn: &Connection, id: &str, import_ref: &str) -> AppResul
 }
 
 /// Create an entity; caller must have validated references.
+///
+/// `import_ref` defaults to the entity's own id: new entities carry their
+/// import anchor with them, so a plain CSV export re-imports as updates
+/// (the export fills `HB.import_ref` from `import_ref` first) instead of
+/// duplicating every row on the first round-trip.
 pub fn create(
     conn: &Connection,
     group_id: &str,
@@ -769,8 +788,8 @@ pub fn create(
                                parent_id, location_id, entity_type_id, serial_number,
                                model_number, manufacturer, notes, purchase_price,
                                purchase_date, purchase_from, warranty_expires,
-                               created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18)",
+                               import_ref, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)",
         params![
             id,
             group_id,
@@ -789,6 +808,7 @@ pub fn create(
             super::ts_to_sql(req.purchase_date),
             req.purchase_from,
             super::ts_to_sql(req.warranty_expires),
+            id,
             now
         ],
     )?;
@@ -1547,5 +1567,46 @@ mod tests {
         let q = EntitiesQuery { q: "%".into(), ..Default::default() };
         let page = list(&conn, "g1", &q).unwrap();
         assert_eq!(page.total, 0, "a literal % must not match everything");
+    }
+
+    #[test]
+    fn create_seeds_import_ref_with_entity_id() {
+        let conn = setup();
+        let item_type: String = conn
+            .query_row(
+                "SELECT id FROM entity_types WHERE group_id = 'g1' AND is_location = 0 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let req = EntityCreate {
+            name: "新物品".into(),
+            description: String::new(),
+            entity_type_id: item_type,
+            parent_id: None,
+            location_id: None,
+            quantity: 1.0,
+            min_quantity: 0.0,
+            tag_ids: Vec::new(),
+            fields: Vec::new(),
+            manufacturer: String::new(),
+            model_number: String::new(),
+            serial_number: String::new(),
+            notes: String::new(),
+            purchase_price: 0.0,
+            purchase_date: None,
+            purchase_from: String::new(),
+            warranty_expires: None,
+        };
+        create(&conn, "g1", "fresh-1", &req).unwrap();
+        let stored: String = conn
+            .query_row("SELECT import_ref FROM entities WHERE id = 'fresh-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "fresh-1", "新实体的导入锚点必须等于自身 id");
+        // 导出侧用 ref 直查即可命中，无需兜底。
+        assert_eq!(
+            find_by_import_ref(&conn, "g1", "fresh-1").unwrap().as_deref(),
+            Some("fresh-1")
+        );
     }
 }

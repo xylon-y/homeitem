@@ -317,6 +317,11 @@ pub fn upsert_row(
     row: &ImportRow,
 ) -> AppResult<(String, bool)> {
     let now = super::now();
+    // `find_by_import_ref` also falls back to a primary-id match, so exports
+    // of rows whose stored `import_ref` is still empty re-import as updates.
+    // The UPDATE branch below then writes `row.import_ref` (= the row's own
+    // id in that case) into the `import_ref` column, closing the legacy gap
+    // for every future import.
     let existing = super::entities::find_by_import_ref(conn, group_id, &row.import_ref)?;
     let location_id = super::csvio::resolve_location_path(conn, group_id, &row.location_path)?;
     let tag_ids: Vec<String> = row
@@ -411,4 +416,86 @@ pub fn upsert_row(
     }
 
     Ok((id, created))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::migrations;
+
+    fn mem_conn() -> r2d2::PooledConnection<r2d2_sqlite::SqliteConnectionManager> {
+        let manager = r2d2_sqlite::SqliteConnectionManager::memory();
+        let pool = r2d2::Pool::builder().max_size(1).build(manager).unwrap();
+        migrations::run(&pool).unwrap();
+        let conn = pool.get().unwrap();
+        conn.execute(
+            "INSERT INTO groups (id, name, currency, created_at, updated_at)
+             VALUES ('g1', 'H', 'CNY', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        conn
+    }
+
+    fn seed_item(conn: &Connection, id: &str, name: &str, import_ref: &str) {
+        let (_, item_type) = super::super::taxonomy::seed_defaults(conn, "g1").unwrap();
+        conn.execute(
+            "INSERT INTO entities (id, group_id, name, entity_type_id, import_ref, created_at, updated_at)
+             VALUES (?1, 'g1', ?2, ?3, ?4, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')",
+            params![id, name, item_type, import_ref],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn upsert_matches_by_id_fallback_then_persists_ref() {
+        let conn = mem_conn();
+        // 存量行：import_ref 为空（旧版 create 不写锚点），id = "legacy-1"。
+        seed_item(&conn, "legacy-1", "旧物品", "");
+        let row = ImportRow {
+            import_ref: "legacy-1".into(),
+            name: "旧物品(导入)".into(),
+            ..Default::default()
+        };
+        let (id, created) = upsert_row(&conn, "g1", &row).unwrap();
+        assert!(!created, "按 id 兜底命中存量行，不得新建");
+        assert_eq!(id, "legacy-1");
+        // UPDATE 分支已把 import_ref 列回填，后续导入走 ref 直查。
+        let stored: String = conn
+            .query_row("SELECT import_ref FROM entities WHERE id = 'legacy-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "legacy-1");
+        let again = upsert_row(&conn, "g1", &row).unwrap();
+        assert!(!again.1, "二次导入仍然命中更新");
+    }
+
+    #[test]
+    fn upsert_ref_miss_falls_back_to_id_match() {
+        let conn = mem_conn();
+        // ref 列存的是另一个值，但行 id 与导入 ref 相同 —— 同组内仍按 id 兜底命中。
+        seed_item(&conn, "row-1", "物品一", "other-ref");
+        let row = ImportRow { import_ref: "row-1".into(), name: "物品一".into(), ..Default::default() };
+        let (id, created) = upsert_row(&conn, "g1", &row).unwrap();
+        assert!(!created);
+        assert_eq!(id, "row-1");
+    }
+
+    #[test]
+    fn upsert_unknown_ref_creates_row() {
+        let conn = mem_conn();
+        seed_item(&conn, "row-1", "物品一", "other-ref");
+        let row = ImportRow { import_ref: "brand-new".into(), name: "新物品".into(), ..Default::default() };
+        let (id, created) = upsert_row(&conn, "g1", &row).unwrap();
+        assert!(created);
+        assert_ne!(id, "row-1");
+    }
+
+    #[test]
+    fn empty_import_ref_always_creates() {
+        let conn = mem_conn();
+        seed_item(&conn, "row-1", "物品一", "other-ref");
+        let row = ImportRow { import_ref: String::new(), name: "无锚点".into(), ..Default::default() };
+        let (_, created) = upsert_row(&conn, "g1", &row).unwrap();
+        assert!(created, "空 ref 不允许按 id 兜底（ref 就是 id 的极端自匹配）");
+    }
 }
