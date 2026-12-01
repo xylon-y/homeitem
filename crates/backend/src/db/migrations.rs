@@ -201,6 +201,11 @@ UPDATE notifiers SET kinds = REPLACE(kinds, 'lowStock', 'lowstock') WHERE kinds 
 
 -- Faster login lookup by display name in addition to the unique email index.
 CREATE INDEX idx_users_name ON users(name COLLATE NOCASE);
+"#), ("003_entity_field_time", r#"
+-- Upstream HomeBox supports a `time` custom-field type; keep its value
+-- separate from free text so CSV round-trips do not flatten it.
+ALTER TABLE entity_fields ADD COLUMN time_value TEXT NOT NULL DEFAULT '';
+CREATE INDEX idx_entity_fields_type ON entity_fields(entity_id, type);
 "#)];
 
 /// Apply all pending migrations.

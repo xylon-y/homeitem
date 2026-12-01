@@ -34,7 +34,13 @@ pub fn parse_entities_query(req: &salvo::Request) -> EntitiesQuery {
         tags: queries.get("tags").cloned().filter(|s| !s.is_empty()),
         negate_tags: flag("negateTags"),
         match_all_tags: flag("matchAllTags"),
-        is_location: one("isLocation").parse::<i8>().ok().map(|v| v != 0),
+        // Contract is `Option<bool>`: accept 1/true/yes/on (case-insensitive)
+        // and 0/false/no/off; anything else is treated as "not supplied".
+        is_location: match one("isLocation").to_ascii_lowercase().as_str() {
+            "1" | "true" | "yes" | "on" => Some(true),
+            "0" | "false" | "no" | "off" => Some(false),
+            _ => None,
+        },
         only_with_photo: flag("onlyWithPhoto"),
         only_without_photo: flag("onlyWithoutPhoto"),
         low_stock: flag("lowStock"),
@@ -101,7 +107,7 @@ pub async fn create_entity(depot: &mut salvo::Depot, req: &mut salvo::Request) -
     let id = uuid::Uuid::new_v4().to_string();
     let gid = auth.group_id.clone();
     let out = with_write(pool, move |conn| {
-        repo::validate_refs(conn, &gid, &body.entity_type_id, &body.parent_id, &body.location_id, &body.tag_ids)?;
+        repo::validate_refs(conn, &gid, &body.entity_type_id, &body.parent_id, &body.location_id, &body.tag_ids, None)?;
         repo::create(conn, &gid, &id, &body)?;
         repo::get(conn, &gid, &id)
     })
@@ -122,7 +128,7 @@ pub async fn update_entity(depot: &mut salvo::Depot, req: &mut salvo::Request) -
     let body: EntityUpdate = json_body(req).await?;
     let gid = auth.group_id.clone();
     let out = with_write(pool, move |conn| {
-        repo::validate_refs(conn, &gid, &body.entity_type_id, &body.parent_id, &body.location_id, &body.tag_ids)?;
+        repo::validate_refs(conn, &gid, &body.entity_type_id, &body.parent_id, &body.location_id, &body.tag_ids, Some(&id))?;
         repo::update(conn, &gid, &id, &body)?;
         repo::get(conn, &gid, &id)
     })

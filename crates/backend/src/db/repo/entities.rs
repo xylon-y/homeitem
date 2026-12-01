@@ -143,43 +143,85 @@ fn map_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Row0> {
     })
 }
 
-/// Walk up `parent_id` from `start` and return the nearest ancestor that is a
-/// location (entity type with `is_location = 1`). Cycle-guarded.
-fn resolve_location_ancestor(
+/// The single authoritative "effective location" resolver.
+///
+/// Semantics (matching upstream HomeBox): an entity's own `location_id`
+/// wins; otherwise walk up `parent_id` and take the first ancestor that has
+/// its own `location_id`, or that is itself a location entity. Cycle-guarded
+/// at 128 hops. List projection, detail, location tree counts, statistics,
+/// filtering and CSV export all call this function.
+pub fn resolve_effective_locations(
     conn: &Connection,
     group_id: &str,
-    start: &str,
-) -> AppResult<Option<(String, String)>> {
-    let mut cur = start.to_string();
-    let mut seen = HashSet::new();
-    for _ in 0..128 {
-        if !seen.insert(cur.clone()) {
-            return Ok(None); // cycle
-        }
-        let parent: Option<String> = conn
-            .query_row(
-                "SELECT parent_id FROM entities WHERE id = ?1 AND group_id = ?2",
-                params![cur, group_id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten();
-        let Some(p) = parent else { return Ok(None) };
-        let loc: Option<(String, String)> = conn
-            .query_row(
-                "SELECT e.id, e.name FROM entities e
-                   JOIN entity_types et ON et.id = e.entity_type_id
-                  WHERE e.id = ?1 AND e.group_id = ?2 AND et.is_location = 1",
-                params![p, group_id],
-                |r| Ok::<_, rusqlite::Error>((text(r, 0)?, text(r, 1)?)),
-            )
-            .optional()?;
-        if loc.is_some() {
-            return Ok(loc);
-        }
-        cur = p;
+    ids: &[String],
+) -> AppResult<HashMap<String, (String, String)>> {
+    let mut out: HashMap<String, (String, String)> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
     }
-    Ok(None)
+    let rows = query_all(
+        conn,
+        "SELECT e.id, e.name, e.parent_id, e.location_id, et.is_location
+           FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+          WHERE e.group_id = ?1",
+        &[&group_id],
+        |r| {
+            Ok::<_, rusqlite::Error>((
+                text(r, 0)?,
+                text(r, 1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                from_bool(r.get(4)?),
+            ))
+        },
+    )?;
+    let mut parent_of: HashMap<String, Option<String>> = HashMap::new();
+    let mut own_loc: HashMap<String, Option<String>> = HashMap::new();
+    let mut name_of: HashMap<String, String> = HashMap::new();
+    let mut is_loc: HashSet<String> = HashSet::new();
+    for (id, name, parent, loc, location) in rows {
+        parent_of.insert(id.clone(), parent);
+        own_loc.insert(id.clone(), loc);
+        name_of.insert(id.clone(), name);
+        if location {
+            is_loc.insert(id);
+        }
+    }
+    for id in ids {
+        let mut cur = id.clone();
+        let mut seen: HashSet<String> = HashSet::new();
+        for _ in 0..128 {
+            if !seen.insert(cur.clone()) {
+                break;
+            }
+            if let Some(Some(loc)) = own_loc.get(&cur) {
+                if let Some(name) = name_of.get(loc) {
+                    out.insert(id.clone(), (loc.clone(), name.clone()));
+                    break;
+                }
+            }
+            if is_loc.contains(&cur) && &cur != id {
+                if let Some(name) = name_of.get(&cur) {
+                    out.insert(id.clone(), (cur.clone(), name.clone()));
+                    break;
+                }
+            }
+            match parent_of.get(&cur).and_then(|p| p.as_ref()) {
+                Some(parent) => cur = parent.clone(),
+                None => break,
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Resolve the effective location of a single entity.
+pub fn resolve_effective_location(
+    conn: &Connection,
+    group_id: &str,
+    id: &str,
+) -> AppResult<Option<(String, String)>> {
+    Ok(resolve_effective_locations(conn, group_id, &[id.to_string()])?.remove(id))
 }
 
 fn stub_summary(id: &str, name: &str) -> EntitySummary {
@@ -210,7 +252,13 @@ fn stub_summary(id: &str, name: &str) -> EntitySummary {
     }
 }
 
-fn summary_of(r: &Row0, tags: Vec<TagSummary>, thumbnail: Option<String>, item_count: i64) -> EntitySummary {
+fn summary_of(
+    r: &Row0,
+    tags: Vec<TagSummary>,
+    thumbnail: Option<String>,
+    item_count: i64,
+    effective_location: Option<(String, String)>,
+) -> EntitySummary {
     EntitySummary {
         id: r.id.clone(),
         name: r.name.clone(),
@@ -225,11 +273,11 @@ fn summary_of(r: &Row0, tags: Vec<TagSummary>, thumbnail: Option<String>, item_c
             .parent_id
             .as_ref()
             .map(|id| Box::new(stub_summary(id, r.parent_name.as_deref().unwrap_or_default()))),
-        location: r
-            .location_id
+        // Use the authoritative resolution so list/detail/tree/stats agree.
+        location: effective_location
             .as_ref()
-            .map(|id| Box::new(stub_summary(id, r.location_name.as_deref().unwrap_or_default()))),
-        location_id: r.location_id.clone(),
+            .map(|(id, name)| Box::new(stub_summary(id, name))),
+        location_id: effective_location.as_ref().map(|(id, _)| id.clone()),
         tags,
         thumbnail_id: thumbnail,
         purchase_price: r.purchase_price,
@@ -249,7 +297,11 @@ fn summary_of(r: &Row0, tags: Vec<TagSummary>, thumbnail: Option<String>, item_c
 // ---------------------------------------------------------------------------
 
 /// Build `WHERE` fragment (including leading AND-conditions) + bound args.
-fn build_where(group_id: &str, q: &EntitiesQuery) -> (String, Vec<String>) {
+fn build_where(
+    group_id: &str,
+    q: &EntitiesQuery,
+    effective_location_matches: Option<&[String]>,
+) -> (String, Vec<String>) {
     let mut sql = String::from(" WHERE e.group_id = ?1");
     let mut args: Vec<String> = vec![group_id.to_string()];
 
@@ -261,27 +313,60 @@ fn build_where(group_id: &str, q: &EntitiesQuery) -> (String, Vec<String>) {
         args.push(bool_sql(is_loc).to_string());
     }
     if !q.q.trim().is_empty() {
-        sql.push_str(
-            " AND (e.name LIKE ? ESCAPE '\\' OR e.description LIKE ? ESCAPE '\\' OR e.serial_number LIKE ? ESCAPE '\\'
-                   OR e.model_number LIKE ? ESCAPE '\\' OR e.manufacturer LIKE ? ESCAPE '\\' OR e.notes LIKE ? ESCAPE '\\'
-                   OR CAST(e.asset_id AS TEXT) LIKE ? ESCAPE '\\')",
-        );
-        let escaped = q
-            .q
-            .trim()
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pat = format!("%{}%", escaped);
-        for _ in 0..7 {
-            args.push(pat.clone());
+        // Multi-token AND: every whitespace-separated token must match at
+        // least one column, including tag names and custom-field values.
+        const SEARCH_COLS: &[&str] = &[
+            "e.name", "e.description", "e.serial_number", "e.model_number",
+            "e.manufacturer", "e.notes", "CAST(e.asset_id AS TEXT)",
+        ];
+        for token in q.q.split_whitespace() {
+            let escaped = token.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+            let pat = format!("%{}%", escaped);
+            let mut ors: Vec<String> = SEARCH_COLS
+                .iter()
+                .map(|col| format!("{col} LIKE ? ESCAPE '\\'"))
+                .collect();
+            ors.push(
+                "EXISTS (SELECT 1 FROM entity_tags se JOIN tags st ON st.id = se.tag_id
+                          WHERE se.entity_id = e.id AND st.name LIKE ? ESCAPE '\\')"
+                    .to_string(),
+            );
+            ors.push(
+                "EXISTS (SELECT 1 FROM entity_fields sf
+                          WHERE sf.entity_id = e.id
+                            AND (sf.text_value LIKE ? ESCAPE '\\'
+                              OR CAST(sf.number_value AS TEXT) LIKE ? ESCAPE '\\'
+                              OR sf.time_value LIKE ? ESCAPE '\\'))"
+                    .to_string(),
+            );
+            sql.push_str(&format!(" AND ({})", ors.join(" OR ")));
+            // The custom-field EXISTS contains three placeholders of its own,
+            // so bind 7 columns + 1 tag + 3 field values, not `ors.len()`.
+            for _ in 0..(SEARCH_COLS.len() + 4) {
+                args.push(pat.clone());
+            }
         }
     }
+    // `q.fields` remains a reserved contract parameter; structured field
+    // filtering is not implemented yet (documented in common/src/query.rs).
     let parent_ids = EntitiesQuery::id_list(&q.parent_ids);
     if !parent_ids.is_empty() {
+        // Direct children plus entities whose *effective* location (own or
+        // nearest location ancestor) is one of the requested locations.
         let ph = vec!["?"; parent_ids.len()].join(",");
-        sql.push_str(&format!(" AND e.parent_id IN ({ph})"));
+        let mut clause = format!("(e.parent_id IN ({ph})");
+        if let Some(matches) = effective_location_matches {
+            if !matches.is_empty() {
+                let ph2 = vec!["?"; matches.len()].join(",");
+                clause.push_str(&format!(" OR e.id IN ({ph2})"));
+            }
+        }
+        clause.push(')');
+        sql.push_str(&format!(" AND {clause}"));
         args.extend(parent_ids);
+        if let Some(matches) = effective_location_matches {
+            args.extend(matches.iter().cloned());
+        }
     }
     let type_ids = EntitiesQuery::id_list(&q.entity_type_ids);
     if !type_ids.is_empty() {
@@ -322,6 +407,26 @@ fn build_where(group_id: &str, q: &EntitiesQuery) -> (String, Vec<String>) {
         sql.push_str(" AND e.min_quantity > 0 AND e.quantity <= e.min_quantity");
     }
     (sql, args)
+}
+
+/// Expand a set of tag ids to include all descendants (`tags.parent_id`).
+/// Filtering by a parent tag must also match items tagged with child tags.
+fn expand_tag_ids(conn: &Connection, group_id: &str, ids: &[String]) -> AppResult<Vec<String>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ph = vec!["?"; ids.len()].join(",");
+    let sql = format!(
+        "WITH RECURSIVE tag_tree(id) AS (
+             SELECT id FROM tags WHERE group_id = ?1 AND id IN ({ph})
+             UNION
+             SELECT t.id FROM tags t JOIN tag_tree tt ON t.parent_id = tt.id
+              WHERE t.group_id = ?1
+         ) SELECT id FROM tag_tree ORDER BY id"
+    );
+    let mut args = vec![group_id.to_string()];
+    args.extend(ids.iter().cloned());
+    query_str(conn, &sql, &args, |r| text(r, 0))
 }
 
 /// Run a query with `?1..n` positional args given as strings.
@@ -371,88 +476,18 @@ fn thumbnails(conn: &Connection, ids: &[String]) -> AppResult<HashMap<String, St
 
 /// Per-location item counts (non-location entities whose resolved location matches).
 fn item_counts(conn: &Connection, group_id: &str) -> AppResult<HashMap<String, i64>> {
-    // Resolve locations in Rust: load minimal graph, walk parent chains.
-    let rows = query_all(
+    // Tree counts use exactly the same resolver as list/detail/statistics.
+    let candidates = query_all(
         conn,
-        "SELECT e.id, e.parent_id, e.location_id, et.is_location, e.archived
-           FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
-          WHERE e.group_id = ?1",
+        "SELECT e.id FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+          WHERE e.group_id = ?1 AND et.is_location = 0 AND e.archived = 0",
         &[&group_id],
-        |r| {
-            Ok::<_, rusqlite::Error>((
-                text(r, 0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, Option<String>>(2)?,
-                from_bool(r.get(3)?),
-                from_bool(r.get(4)?),
-            ))
-        },
+        |r| text(r, 0),
     )?;
-
-    let mut parent_of: HashMap<String, Option<String>> = HashMap::new();
-    let mut own_loc: HashMap<String, Option<String>> = HashMap::new();
-    let mut is_loc: HashSet<String> = HashSet::new();
-    let mut archived: HashSet<String> = HashSet::new();
-    for (id, p, l, loc, arch) in rows {
-        parent_of.insert(id.clone(), p);
-        own_loc.insert(id.clone(), l);
-        if loc {
-            is_loc.insert(id.clone());
-        }
-        if arch {
-            archived.insert(id);
-        }
-    }
-
-    let resolve = |start: &str| -> Option<String> {
-        let mut cur = start.to_string();
-        let mut hops = 0;
-        loop {
-            if hops > 64 {
-                return None; // cycle guard
-            }
-            if let Some(l) = own_loc.get(&cur) {
-                if let Some(l) = l {
-                    return Some(l.clone());
-                }
-            }
-            if is_loc.contains(&cur) && cur != start {
-                return Some(cur.clone());
-            }
-            match parent_of.get(&cur) {
-                Some(Some(p)) => {
-                    cur = p.clone();
-                    hops += 1;
-                }
-                _ => return None,
-            }
-        }
-    };
-
+    let resolved = resolve_effective_locations(conn, group_id, &candidates)?;
     let mut counts: HashMap<String, i64> = HashMap::new();
-    for (id, _, _, loc, arch) in query_all(
-        conn,
-        "SELECT e.id, 0, 0, et.is_location, e.archived
-           FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
-          WHERE e.group_id = ?1",
-        &[&group_id],
-        |r| {
-            Ok::<_, rusqlite::Error>((
-                text(r, 0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                from_bool(r.get(3)?),
-                from_bool(r.get(4)?),
-            ))
-        },
-    )? {
-        let _ = &archived;
-        if loc || arch {
-            continue;
-        }
-        if let Some(l) = resolve(&id) {
-            *counts.entry(l).or_insert(0) += 1;
-        }
+    for (_, (loc_id, _)) in resolved {
+        *counts.entry(loc_id).or_insert(0) += 1;
     }
     Ok(counts)
 }
@@ -467,7 +502,33 @@ pub fn list(
     group_id: &str,
     q: &EntitiesQuery,
 ) -> AppResult<Page<EntitySummary>> {
-    let (where_sql, args) = build_where(group_id, q);
+    // Expand nested tags once, then let `build_where` use the flattened set.
+    let mut effective_q = q.clone();
+    let requested_tags = EntitiesQuery::id_list(&q.tags);
+    if !requested_tags.is_empty() {
+        effective_q.tags = Some(expand_tag_ids(conn, group_id, &requested_tags)?.join(","));
+    }
+    // Location filters honour effective locations (own id or nearest
+    // location ancestor), not just direct `parent_id` matches.
+    let requested_locations = EntitiesQuery::id_list(&q.parent_ids);
+    let mut location_matches: Vec<String> = Vec::new();
+    if !requested_locations.is_empty() {
+        let wanted: HashSet<String> = requested_locations.into_iter().collect();
+        let all: Vec<String> = query_all(
+            conn,
+            "SELECT id FROM entities WHERE group_id = ?1",
+            &[&group_id],
+            |r| text(r, 0),
+        )?;
+        let resolved = resolve_effective_locations(conn, group_id, &all)?;
+        location_matches = resolved
+            .into_iter()
+            .filter(|(_, (loc_id, _))| wanted.contains(loc_id))
+            .map(|(id, _)| id)
+            .collect();
+        location_matches.sort();
+    }
+    let (where_sql, args) = build_where(group_id, &effective_q, Some(&location_matches));
 
     let count_sql = format!("SELECT COUNT(*) FROM entities e JOIN entity_types et ON et.id = e.entity_type_id {where_sql}");
     let refs: Vec<&dyn ToSql> = args.iter().map(|s| s as &dyn ToSql).collect();
@@ -494,6 +555,7 @@ pub fn list(
     let rows = query_str(conn, &data_sql, &data_args, map_row)?;
 
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let effective = resolve_effective_locations(conn, group_id, &ids)?;
     let tags = super::taxonomy::tags_for_entities(conn, &ids)?;
     let thumbs = thumbnails(conn, &ids)?;
     let counts = if q.is_location == Some(true) {
@@ -510,6 +572,7 @@ pub fn list(
                 tags.get(&r.id).cloned().unwrap_or_default(),
                 thumbs.get(&r.id).cloned(),
                 counts.get(&r.id).copied().unwrap_or(0),
+                effective.get(&r.id).cloned(),
             )
         })
         .collect();
@@ -519,15 +582,16 @@ pub fn list(
 /// Full detail including fields, attachments and maintenance count.
 pub fn get(conn: &Connection, group_id: &str, id: &str) -> AppResult<EntityOut> {
     let sql = format!("SELECT {COLS}{DETAIL_EXTRA} {FROM} WHERE e.group_id = ?1 AND e.id = ?2");
-    let r = query_one_str(conn, &sql, &[group_id.to_string(), id.to_string()], map_row)?
-        .ok_or_else(|| AppError::NotFound("物品不存在".into()))?;
-
-    let detail = query_one_str(
+    // One query, one snapshot: the old implementation ran the identical SQL
+    // twice and `.expect()`ed the second row, turning a concurrent delete
+    // into a 500 instead of a 404.
+    let (r, detail) = query_one_str(
         conn,
         &sql,
         &[group_id.to_string(), id.to_string()],
         |row| {
-            Ok::<_, rusqlite::Error>(DetailCols {
+            let base = map_row(row)?;
+            let detail = DetailCols {
                 serial: text(row, c::SERIAL)?,
                 model: text(row, c::MODEL)?,
                 manufacturer: text(row, c::MFR)?,
@@ -540,10 +604,11 @@ pub fn get(conn: &Connection, group_id: &str, id: &str) -> AppResult<EntityOut> 
                 sold_notes: text(row, c::SOLD_NOTES)?,
                 reminder_note: text(row, c::REMINDER_NOTE)?,
                 sync_child: from_bool(row.get(c::SYNC_CHILD)?),
-            })
+            };
+            Ok::<_, rusqlite::Error>((base, detail))
         },
     )?
-    .expect("row just fetched");
+    .ok_or_else(|| AppError::NotFound("物品不存在".into()))?;
 
     let tags = super::taxonomy::tags_for_entity(conn, id)?;
     let thumbs = thumbnails(conn, &[id.to_string()])?;
@@ -560,16 +625,9 @@ pub fn get(conn: &Connection, group_id: &str, id: &str) -> AppResult<EntityOut> 
         |row| row.get(0),
     )?;
 
-    let mut summary = summary_of(&r, tags, thumbs.get(id).cloned(), child_count);
-    // Upstream behavior: an item inherits the nearest location ancestor when
-    // it has no explicit location_id. Keep detail view consistent with the
-    // location tree / statistics (which already resolve through parent_id).
-    if summary.location_id.is_none() {
-        if let Some((loc_id, loc_name)) = resolve_location_ancestor(conn, group_id, id)? {
-            summary.location_id = Some(loc_id.clone());
-            summary.location = Some(Box::new(stub_summary(&loc_id, &loc_name)));
-        }
-    }
+    // Detail shares the same resolver as list/tree/statistics.
+    let effective = resolve_effective_location(conn, group_id, id)?;
+    let summary = summary_of(&r, tags, thumbs.get(id).cloned(), child_count, effective);
     Ok(EntityOut {
         summary,
         serial_number: detail.serial,
@@ -609,7 +667,7 @@ struct DetailCols {
 pub fn list_fields(conn: &Connection, entity_id: &str) -> AppResult<Vec<EntityFieldData>> {
     query_all(
         conn,
-        "SELECT id, name, type, text_value, number_value, boolean_value
+        "SELECT id, name, type, text_value, number_value, boolean_value, time_value
            FROM entity_fields WHERE entity_id = ?1 ORDER BY name",
         params![entity_id],
         |row| {
@@ -620,6 +678,7 @@ pub fn list_fields(conn: &Connection, entity_id: &str) -> AppResult<Vec<EntityFi
                 text_value: text(row, 3)?,
                 number_value: row.get(4)?,
                 boolean_value: from_bool(row.get(5)?),
+                time_value: text(row, 6)?,
             })
         },
     )
@@ -630,8 +689,8 @@ fn set_fields(conn: &Connection, entity_id: &str, fields: &[EntityFieldData]) ->
     conn.execute("DELETE FROM entity_fields WHERE entity_id = ?1", params![entity_id])?;
     for f in fields {
         conn.execute(
-            "INSERT INTO entity_fields (id, entity_id, name, type, text_value, number_value, boolean_value)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO entity_fields (id, entity_id, name, type, text_value, number_value, boolean_value, time_value)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 f.id,
                 entity_id,
@@ -639,7 +698,8 @@ fn set_fields(conn: &Connection, entity_id: &str, fields: &[EntityFieldData]) ->
                 f.kind,
                 f.text_value,
                 f.number_value,
-                bool_sql(f.boolean_value)
+                bool_sql(f.boolean_value),
+                f.time_value
             ],
         )?;
     }
@@ -733,6 +793,7 @@ pub fn create(
         ],
     )?;
     super::taxonomy::set_entity_tags(conn, id, &req.tag_ids)?;
+    set_fields(conn, id, &req.fields)?;
     Ok(())
 }
 
@@ -799,6 +860,44 @@ pub fn update(
 
 use super::ts_to_sql;
 
+/// Reject a parent that is the entity itself or one of its descendants.
+///
+/// Shared by PUT (`validate_refs`) and PATCH so both paths enforce the same
+/// invariant: a `parent_id` cycle makes the subtree vanish from the location
+/// tree and truncates breadcrumbs.
+fn validate_parent_no_cycle(
+    conn: &Connection,
+    group_id: &str,
+    id: &str,
+    parent_id: Option<&str>,
+) -> AppResult<()> {
+    let Some(parent) = parent_id else {
+        return Ok(());
+    };
+    if parent == id {
+        return Err(AppError::Validation("上级不能是自身".into()));
+    }
+    let mut cur = parent.to_string();
+    for _ in 0..128 {
+        let next: Option<String> = conn
+            .query_row(
+                "SELECT parent_id FROM entities WHERE id = ?1 AND group_id = ?2",
+                params![cur, group_id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        match next {
+            Some(n) if n == id => {
+                return Err(AppError::Validation("上级层级不能形成循环".into()));
+            }
+            Some(n) => cur = n,
+            None => return Ok(()),
+        }
+    }
+    Ok(())
+}
+
 /// Partial update.
 pub fn patch(
     conn: &Connection,
@@ -814,35 +913,8 @@ pub fn patch(
         )?;
     }
     if let Some(parent) = &req.parent_id {
-        // Reject self-reference and cycles: walking `parent_id` upward must
-        // never return to `id`, otherwise the entity silently vanishes from
-        // the location tree and breadcrumbs truncate.
-        if let Some(p) = parent {
-            if p == id {
-                return Err(AppError::Validation("上级不能是自身".into()));
-            }
-            let mut cur = p.clone();
-            let mut hops = 0;
-            while hops < 128 {
-                let next: Option<String> = conn
-                    .query_row(
-                        "SELECT parent_id FROM entities WHERE id = ?1 AND group_id = ?2",
-                        params![cur, group_id],
-                        |r| r.get(0),
-                    )
-                    .optional()
-                    .unwrap_or(None)
-                    .flatten();
-                match next {
-                    Some(n) if n == id => {
-                        return Err(AppError::Validation("上级层级不能形成循环".into()))
-                    }
-                    Some(n) => cur = n,
-                    None => break,
-                }
-                hops += 1;
-            }
-        }
+        // Cycle guard shared with the PUT path.
+        validate_parent_no_cycle(conn, group_id, id, parent.as_deref())?;
         conn.execute(
             "UPDATE entities SET parent_id = ?1, updated_at = ?2 WHERE id = ?3 AND group_id = ?4",
             params![parent, now, id, group_id],
@@ -1211,6 +1283,7 @@ pub fn validate_refs(
     parent_id: &Option<String>,
     location_id: &Option<String>,
     tag_ids: &[String],
+    self_id: Option<&str>,
 ) -> AppResult<()> {
     let type_ok: i64 = conn.query_row(
         "SELECT COUNT(*) FROM entity_types WHERE id = ?1 AND group_id = ?2",
@@ -1229,6 +1302,11 @@ pub fn validate_refs(
         if ok == 0 {
             return Err(AppError::Validation("上级位置不存在".into()));
         }
+    }
+    // PUT must be as cycle-safe as PATCH. `self_id` is absent on create
+    // (no id exists yet), present on full update.
+    if let Some(id) = self_id {
+        validate_parent_no_cycle(conn, group_id, id, parent_id.as_deref())?;
     }
     for tid in tag_ids {
         let ok: i64 = conn.query_row(
@@ -1382,6 +1460,7 @@ mod tests {
             text_value: "黑".into(),
             number_value: 0.0,
             boolean_value: false,
+            time_value: String::new(),
         };
         set_fields(&conn, "it1", &[f]).unwrap();
 
@@ -1434,6 +1513,32 @@ mod tests {
             ..Default::default()
         };
         assert!(validate_patch_refs(&conn, "g1", &req).is_err());
+    }
+
+    #[test]
+    fn put_cycle_is_rejected() {
+        let conn = setup();
+        let item_type: String = conn
+            .query_row(
+                "SELECT id FROM entity_types WHERE group_id = 'g1' AND is_location = 0 LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        // Self-reference and a two-node cycle must both be rejected by the
+        // same validator used by PUT and PATCH.
+        let self_parent = Some("loc1".to_string());
+        assert!(validate_refs(&conn, "g1", &item_type, &self_parent, &None, &[], Some("loc1")).is_err());
+        // loc2 already exists in the fixture; make it a child of loc1.
+        conn.execute(
+            "UPDATE entities SET parent_id = 'loc1' WHERE id = 'loc2'",
+            [],
+        )
+        .unwrap();
+        let child_parent = Some("loc2".to_string());
+        assert!(validate_refs(&conn, "g1", &item_type, &child_parent, &None, &[], Some("loc1")).is_err());
+        // A legal parent still passes.
+        assert!(validate_refs(&conn, "g1", &item_type, &None, &None, &[], Some("loc1")).is_ok());
     }
 
     #[test]

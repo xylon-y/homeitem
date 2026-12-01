@@ -13,6 +13,11 @@ struct FrontendAssets;
 /// Serve embedded SPA under any path; the state hoop must run before it.
 #[salvo::handler]
 pub async fn serve_asset(depot: &mut Depot, req: &mut Request, res: &mut Response) {
+    // Never return index.html for an unmatched API path: clients expect JSON.
+    if req.uri().path().starts_with("/api/v1/") {
+        crate::auth::guard::write_api_not_found(res);
+        return;
+    }
     let config = crate::router::config(depot);
     let raw = req
         .uri()

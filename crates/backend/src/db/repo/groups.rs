@@ -70,14 +70,16 @@ pub fn create_invitation(
 }
 
 /// Look up a valid (unexpired) invitation by token.
+/// Returns `(id, group_id, role, expected_email)` for a valid invitation.
+/// The email is returned so callers can enforce the token binding.
 pub fn find_invitation(
     conn: &Connection,
     token: &str,
-) -> AppResult<Option<(String, String, GroupRole)>> {
+) -> AppResult<Option<(String, String, GroupRole, Option<String>)>> {
     let now = super::now();
     let row = query_optional(
         conn,
-        "SELECT id, group_id, role FROM group_invitations
+        "SELECT id, group_id, role, email FROM group_invitations
           WHERE token = ?1 AND (expires_at IS NULL OR expires_at > ?2)",
         &[&token, &now],
         |r| {
@@ -86,6 +88,7 @@ pub fn find_invitation(
                 text(r, 0)?,
                 text(r, 1)?,
                 role.parse().unwrap_or(GroupRole::User),
+                text_opt(r, 3)?,
             ))
         },
     )?;
@@ -151,6 +154,7 @@ mod tests {
         let found = find_invitation(&conn, "tok123").unwrap().expect("found");
         assert_eq!(found.1, "g1");
         assert_eq!(found.2, GroupRole::User);
+        assert_eq!(found.3.as_deref(), Some("a@x.com"));
         assert!(find_invitation(&conn, "wrong").unwrap().is_none());
         let list = list_invitations(&conn, "g1").unwrap();
         assert_eq!(list.len(), 1);

@@ -172,6 +172,29 @@ pub fn already_sent(conn: &Connection, notifier_id: &str, dedupe_key: &str) -> A
     Ok(exists.is_some())
 }
 
+/// Atomically claim a `(notifier, dedupe_key)` slot before attempting delivery.
+///
+/// Returns `true` only for the caller that inserted the row; competing
+/// scanners get `false` from the unique index and skip the send. This closes
+/// the check-send-record race that previously allowed duplicate mail.
+pub fn try_claim_send(conn: &Connection, notifier_id: &str, dedupe_key: &str) -> AppResult<bool> {
+    let n = conn.execute(
+        "INSERT OR IGNORE INTO notification_log (id, notifier_id, dedupe_key, sent_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![uuid::Uuid::new_v4().to_string(), notifier_id, dedupe_key, super::now()],
+    )?;
+    Ok(n > 0)
+}
+
+/// Release a claim whose delivery failed, so a later scan can retry.
+pub fn release_claim(conn: &Connection, notifier_id: &str, dedupe_key: &str) -> AppResult<()> {
+    conn.execute(
+        "DELETE FROM notification_log WHERE notifier_id = ?1 AND dedupe_key = ?2",
+        params![notifier_id, dedupe_key],
+    )?;
+    Ok(())
+}
+
 /// Record a successful send (idempotent).
 pub fn record_send(conn: &Connection, notifier_id: &str, dedupe_key: &str) -> AppResult<()> {
     conn.execute(
@@ -405,43 +428,42 @@ pub fn statistics(conn: &Connection, group_id: &str) -> AppResult<Statistics> {
 /// along parent_id" resolution as the location tree counts, so the two views
 /// never disagree.
 pub fn stats_by_location(conn: &Connection, group_id: &str) -> AppResult<Vec<TotalsByOrganizer>> {
-    query_all(
+    // Reuse the single authoritative resolver instead of a fourth SQL CTE.
+    let locations = query_all(
         conn,
-        "WITH RECURSIVE items AS (
-             SELECT e.id, e.quantity, e.purchase_price, e.location_id, e.parent_id
-               FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
-              WHERE e.group_id = ?1 AND e.archived = 0 AND et.is_location = 0
-         ),
-         resolved(id, quantity, purchase_price, location_id, hops) AS (
-             SELECT i.id, i.quantity, i.purchase_price,
-                    CASE WHEN i.location_id IS NOT NULL THEN i.location_id ELSE i.parent_id END, 0
-               FROM items i
-            UNION ALL
-             SELECT r.id, r.quantity, r.purchase_price, e.parent_id, r.hops + 1
-               FROM resolved r JOIN entities e ON e.id = r.location_id AND e.group_id = ?1
-              WHERE r.location_id IS NOT NULL AND r.hops < 64
-                AND e.entity_type_id NOT IN (SELECT id FROM entity_types WHERE is_location = 1)
-                AND e.parent_id IS NOT NULL
-         )
-         SELECT l.id, l.name,
-                COALESCE(SUM(r.quantity * r.purchase_price), 0),
-                COALESCE(COUNT(r.id), 0)
-           FROM entities l
+        "SELECT l.id, l.name FROM entities l
            JOIN entity_types lt ON lt.id = l.entity_type_id AND lt.is_location = 1
-           LEFT JOIN resolved r ON r.location_id = l.id
-          WHERE l.group_id = ?1
-          GROUP BY l.id, l.name
-          ORDER BY 3 DESC",
+          WHERE l.group_id = ?1",
         params![group_id],
-        |r| {
-            Ok::<_, rusqlite::Error>(TotalsByOrganizer {
-                id: text(r, 0)?,
-                name: text(r, 1)?,
-                total: r.get(2)?,
-                count: r.get(3)?,
-            })
-        },
-    )
+        |r| Ok::<_, rusqlite::Error>((text(r, 0)?, text(r, 1)?)),
+    )?;
+    let items = query_all(
+        conn,
+        "SELECT e.id, e.quantity, e.purchase_price
+           FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+          WHERE e.group_id = ?1 AND e.archived = 0 AND et.is_location = 0",
+        params![group_id],
+        |r| Ok::<_, rusqlite::Error>((text(r, 0)?, r.get::<_, f64>(1)?, r.get::<_, f64>(2)?)),
+    )?;
+    let ids: Vec<String> = items.iter().map(|(id, _, _)| id.clone()).collect();
+    let resolved = super::entities::resolve_effective_locations(conn, group_id, &ids)?;
+    let mut totals: HashMap<String, (f64, i64)> = HashMap::new();
+    for (id, qty, price) in &items {
+        if let Some((loc_id, _)) = resolved.get(id) {
+            let entry = totals.entry(loc_id.clone()).or_insert((0.0, 0));
+            entry.0 += qty * price;
+            entry.1 += 1;
+        }
+    }
+    let mut out: Vec<TotalsByOrganizer> = locations
+        .into_iter()
+        .map(|(id, name)| {
+            let (total, count) = totals.remove(&id).unwrap_or((0.0, 0));
+            TotalsByOrganizer { id, name, total, count }
+        })
+        .collect();
+    out.sort_by(|a, b| b.total.partial_cmp(&a.total).unwrap_or(std::cmp::Ordering::Equal));
+    Ok(out)
 }
 
 /// Value totals grouped by tag.
@@ -587,6 +609,29 @@ mod tests {
         assert_eq!(s.total_with_warranty, 1);
         assert_eq!(s.total_low_stock, 1);
         assert!(s.total_value > 0.0 || (s.total_value - 0.0).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn claim_is_atomic_and_releasable() {
+        let conn = setup();
+        let id = create_notifier(
+            &conn,
+            "g1",
+            &NotifierCreate {
+                name: "邮件".into(),
+                kind: NotifierKind::Email,
+                target: "me@example.com".into(),
+                is_active: true,
+                kinds: vec![ReminderKind::Warranty],
+            },
+        )
+        .unwrap();
+        // Only the first concurrent scanner may claim a dedupe key.
+        assert!(try_claim_send(&conn, &id, "warranty:it1:2026-06-01").unwrap());
+        assert!(!try_claim_send(&conn, &id, "warranty:it1:2026-06-01").unwrap());
+        // A failed delivery releases the slot for a later retry.
+        release_claim(&conn, &id, "warranty:it1:2026-06-01").unwrap();
+        assert!(try_claim_send(&conn, &id, "warranty:it1:2026-06-01").unwrap());
     }
 
     #[test]

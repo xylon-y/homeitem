@@ -6,7 +6,9 @@ use leptos::task::spawn_local;
 use leptos_router::hooks::use_params_map;
 use wasm_bindgen_futures::JsFuture;
 
-use common::dto::{EntityCreate, EntityOut, EntityPatch, EntityUpdate, ItemAttachment, TreeItem};
+use common::dto::{
+    EntityCreate, EntityFieldData, EntityOut, EntityPatch, EntityUpdate, ItemAttachment, TreeItem,
+};
 
 use crate::api;
 
@@ -46,15 +48,41 @@ fn flatten_locations(items: &[TreeItem], depth: usize, out: &mut Vec<(String, St
 pub fn ItemsPage() -> impl IntoView {
     let query = RwSignal::new(String::new());
     let page = RwSignal::new(1i64);
+    // Structured filter controls (backend already supports all of these).
+    let tag_filter = RwSignal::new(String::new());
+    let type_filter = RwSignal::new(String::new());
+    let location_filter = RwSignal::new(String::new());
+    let only_photo = RwSignal::new(false);
+    let low_stock = RwSignal::new(false);
+    let order_by = RwSignal::new("name".to_string());
+    let order_direction = RwSignal::new("asc".to_string());
+    let tag_options = LocalResource::new(|| async move { api::tags().await.ok() });
+    let type_options = LocalResource::new(|| async move { api::entity_types().await.ok() });
+    let location_tree = LocalResource::new(|| async move { api::locations_tree().await.ok() });
     let results = LocalResource::new(move || {
-        let q = query.get();
-        let p = page.get();
+        let (q, p) = (query.get(), page.get());
+        let (tag, typ, loc) = (tag_filter.get(), type_filter.get(), location_filter.get());
+        let (photo, stock) = (only_photo.get(), low_stock.get());
+        let (order, direction) = (order_by.get(), order_direction.get());
         async move {
-            let mut qs = format!("page={p}&pageSize=25");
-            if !q.trim().is_empty() {
-                qs.push_str(&format!("&q={}", urlencoding_lite(&q)));
+            let mut opts = api::EntityQuery::default();
+            opts.q = q;
+            opts.page = p;
+            opts.page_size = 25;
+            if !tag.is_empty() {
+                opts.tag_ids.push(tag);
             }
-            api::entities(&qs).await.ok()
+            if !typ.is_empty() {
+                opts.entity_type_ids.push(typ);
+            }
+            if !loc.is_empty() {
+                opts.parent_ids.push(loc);
+            }
+            opts.only_with_photo = photo;
+            opts.low_stock = stock;
+            opts.order_by = order;
+            opts.order_direction = direction;
+            api::entities_query(&opts).await.ok()
         }
     });
 
@@ -69,6 +97,65 @@ pub fn ItemsPage() -> impl IntoView {
                 <input type="search" placeholder="搜索名称、序列号、备注…" bind:value=query />
                 <button type="submit">"搜索"</button>
             </form>
+
+            <div class="filters">
+                <label>"标签"
+                    <select on:change=move |ev: ev::Event| { tag_filter.set(event_target_value(&ev)); page.set(1); results.refetch(); }>
+                        <option value="">"全部标签"</option>
+                        {move || tag_options.get().flatten().unwrap_or_default().into_iter().map(|t| {
+                            let tid = t.id.clone();
+                            view! { <option value=tid.clone() prop:selected=move || tag_filter.get() == tid>{t.name}</option> }
+                        }).collect_view()}
+                    </select>
+                </label>
+                <label>"类型"
+                    <select on:change=move |ev: ev::Event| { type_filter.set(event_target_value(&ev)); page.set(1); results.refetch(); }>
+                        <option value="">"全部类型"</option>
+                        {move || type_options.get().flatten().unwrap_or_default().into_iter().map(|t| {
+                            let tid = t.id.clone();
+                            view! { <option value=tid.clone() prop:selected=move || type_filter.get() == tid>{t.name}</option> }
+                        }).collect_view()}
+                    </select>
+                </label>
+                <label>"位置"
+                    <select on:change=move |ev: ev::Event| { location_filter.set(event_target_value(&ev)); page.set(1); results.refetch(); }>
+                        <option value="">"全部位置"</option>
+                        {move || {
+                            let mut opts: Vec<(String, String)> = Vec::new();
+                            if let Some(tree) = location_tree.get().flatten() {
+                                flatten_locations(&tree, 0, &mut opts);
+                            }
+                            opts.into_iter().map(|(lid, lname)| {
+                                let selected_id = lid.clone();
+                                view! { <option value=lid prop:selected=move || location_filter.get() == selected_id>{lname}</option> }
+                            }).collect_view()
+                        }}
+                    </select>
+                </label>
+                <label>"排序"
+                    <select on:change=move |ev: ev::Event| { order_by.set(event_target_value(&ev)); page.set(1); results.refetch(); }>
+                        <option value="name">"名称"</option>
+                        <option value="updatedAt">"更新时间"</option>
+                        <option value="createdAt">"创建时间"</option>
+                        <option value="purchasePrice">"价格"</option>
+                        <option value="quantity">"数量"</option>
+                    </select>
+                </label>
+                <label>"方向"
+                    <select on:change=move |ev: ev::Event| { order_direction.set(event_target_value(&ev)); page.set(1); results.refetch(); }>
+                        <option value="asc">"升序"</option>
+                        <option value="desc">"降序"</option>
+                    </select>
+                </label>
+                <label class="checkbox">
+                    <input type="checkbox" bind:checked=only_photo on:change=move |_| { page.set(1); results.refetch(); } />
+                    "仅带照片"
+                </label>
+                <label class="checkbox">
+                    <input type="checkbox" bind:checked=low_stock on:change=move |_| { page.set(1); results.refetch(); } />
+                    "低库存"
+                </label>
+            </div>
 
             <Suspense fallback={|| view! { <p class="muted">"加载中…"</p> }}>
                 {move || Suspend::new(async move {
@@ -173,16 +260,6 @@ fn render_loc(item: &common::dto::TreeItem) -> AnyView {
     }.into_any()
 }
 
-/// 轻量 URL 编码（避免额外依赖）。
-fn urlencoding_lite(s: &str) -> String {
-    s.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
 /// 物品新建 / 编辑页。
 #[component]
 pub fn ItemFormPage() -> impl IntoView {
@@ -219,6 +296,12 @@ pub fn ItemFormPage() -> impl IntoView {
     let purchase_from = RwSignal::new(String::new());
     let warranty_expires = RwSignal::new(String::new());
     let notes = RwSignal::new(String::new());
+    // 自定义字段编辑器：名称 / 类型 / 值，提交时整体替换。
+    let custom_fields = RwSignal::new(Vec::<EntityFieldData>::new());
+    let new_field_name = RwSignal::new(String::new());
+    let new_field_value = RwSignal::new(String::new());
+    let new_field_kind = RwSignal::new("text".to_string());
+    let field_seq = RwSignal::new(0usize);
     // 编辑时保留原实体，提交时复制表单未覆盖的全部字段。
     let loaded = RwSignal::new(None::<EntityOut>);
     let error = RwSignal::new(None::<String>);
@@ -247,6 +330,7 @@ pub fn ItemFormPage() -> impl IntoView {
             serial_number.set(e.serial_number.clone());
             purchase_from.set(e.purchase_from.clone());
             notes.set(e.notes.clone());
+            custom_fields.set(e.fields.clone());
             loaded.set(Some(e));
         }
     });
@@ -278,6 +362,7 @@ pub fn ItemFormPage() -> impl IntoView {
         let note = notes.get();
         let edit_id = id();
         let base = loaded.get();
+        let field_values = custom_fields.get();
         error.set(None);
         busy.set(true);
 
@@ -315,7 +400,7 @@ pub fn ItemFormPage() -> impl IntoView {
                         reminder_date: e.summary.reminder_date,
                         reminder_note: e.reminder_note,
                         sync_child_entity_locations: e.sync_child_entity_locations,
-                        fields: e.fields,
+                        fields: field_values.clone(),
                     };
                     api::update_entity(&iid, &serde_json::to_value(req).unwrap())
                         .await
@@ -343,6 +428,7 @@ pub fn ItemFormPage() -> impl IntoView {
                         purchase_date: pd,
                         purchase_from: from,
                         warranty_expires: we,
+                        fields: field_values,
                     };
                     api::create_entity(&req).await.map(|out| out.summary.id)
                 }
@@ -453,6 +539,86 @@ pub fn ItemFormPage() -> impl IntoView {
                         "备注"
                         <textarea bind:value=notes />
                     </label>
+                    <fieldset class="field custom-fields">
+                        <legend>"自定义字段"</legend>
+                        <div class="field-list">
+                            {move || custom_fields.get().into_iter().enumerate().map(|(i, f)| {
+                                let fname = f.name.clone();
+                                let fkind = f.kind.clone();
+                                let fvalue = match f.kind.as_str() {
+                                    "number" => f.number_value.to_string(),
+                                    "boolean" => f.boolean_value.to_string(),
+                                    "time" => f.time_value.clone(),
+                                    _ => f.text_value.clone(),
+                                };
+                                view! {
+                                    <div class="field-row">
+                                        <input type="text" value=fname
+                                            on:change=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                custom_fields.update(|fs| fs[i].name = v);
+                                            } />
+                                        <select on:change=move |ev| {
+                                            let v = event_target_value(&ev);
+                                            custom_fields.update(|fs| fs[i].kind = v);
+                                        }>
+                                            <option value="text" selected=fkind == "text">"文本"</option>
+                                            <option value="number" selected=fkind == "number">"数字"</option>
+                                            <option value="boolean" selected=fkind == "boolean">"布尔"</option>
+                                            <option value="time" selected=fkind == "time">"时间"</option>
+                                        </select>
+                                        <input type="text" value=fvalue
+                                            on:change=move |ev| {
+                                                let v = event_target_value(&ev);
+                                                custom_fields.update(|fs| {
+                                                    let field = &mut fs[i];
+                                                    match field.kind.as_str() {
+                                                        "number" => field.number_value = v.parse().unwrap_or(0.0),
+                                                        "boolean" => field.boolean_value = v.eq_ignore_ascii_case("true") || v == "1",
+                                                        "time" => field.time_value = v,
+                                                        _ => field.text_value = v,
+                                                    }
+                                                });
+                                            } />
+                                        <button type="button" on:click=move |_| {
+                                            custom_fields.update(|fs| { fs.remove(i); });
+                                        }>"删除"</button>
+                                    </div>
+                                }
+                            }).collect_view()}
+                        </div>
+                        <div class="field-row">
+                            <input type="text" placeholder="字段名" bind:value=new_field_name />
+                            <select bind:value=new_field_kind>
+                                <option value="text">"文本"</option>
+                                <option value="number">"数字"</option>
+                                <option value="boolean">"布尔"</option>
+                                <option value="time">"时间"</option>
+                            </select>
+                            <input type="text" placeholder="值" bind:value=new_field_value />
+                            <button type="button" on:click=move |_| {
+                                let field_name = new_field_name.get().trim().to_string();
+                                if field_name.is_empty() {
+                                    return;
+                                }
+                                let kind = new_field_kind.get();
+                                let value = new_field_value.get();
+                                let seq = field_seq.get();
+                                field_seq.set(seq + 1);
+                                custom_fields.update(|fs| fs.push(EntityFieldData {
+                                    id: format!("tmp-{seq}"),
+                                    name: field_name,
+                                    text_value: if kind == "text" { value.clone() } else { String::new() },
+                                    number_value: if kind == "number" { value.parse().unwrap_or(0.0) } else { 0.0 },
+                                    boolean_value: kind == "boolean" && (value == "true" || value == "1"),
+                                    time_value: if kind == "time" { value } else { String::new() },
+                                    kind,
+                                }));
+                                new_field_name.set(String::new());
+                                new_field_value.set(String::new());
+                            }>"添加字段"</button>
+                        </div>
+                    </fieldset>
                     <Show when=move || error.get().is_some()>
                         <p class="error">{move || error.get()}</p>
                     </Show>

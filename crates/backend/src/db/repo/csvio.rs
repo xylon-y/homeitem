@@ -3,7 +3,7 @@
 //! Wire columns mirror upstream HomeBox (`HB.*` prefix) so exports can be
 //! re-imported there and vice versa.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection};
 
@@ -36,7 +36,45 @@ pub struct ExportRow {
     pub sold_notes: String,
     pub location_name: String,
     pub tags: Vec<String>,
-    pub fields: Vec<(String, String)>,
+    /// (name, type, value) — type is one of text|number|boolean|time.
+    pub fields: Vec<(String, String, String)>,
+}
+
+/// Full `root / child / leaf` paths for every entity in a group.
+///
+/// The old export wrote only the leaf location name, so `Home / Office / Desk`
+/// collapsed into a single top-level `Desk` on re-import.
+fn location_paths(conn: &Connection, group_id: &str) -> AppResult<HashMap<String, String>> {
+    let rows = query_all(
+        conn,
+        "SELECT id, name, parent_id FROM entities WHERE group_id = ?1",
+        params![group_id],
+        |r| Ok::<_, rusqlite::Error>((text(r, 0)?, text(r, 1)?, r.get::<_, Option<String>>(2)?)),
+    )?;
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut parents: HashMap<String, Option<String>> = HashMap::new();
+    for (id, name, parent) in rows {
+        names.insert(id.clone(), name);
+        parents.insert(id, parent);
+    }
+    let mut out = HashMap::new();
+    for id in names.keys() {
+        let mut parts = Vec::new();
+        let mut cur: Option<String> = Some(id.clone());
+        let mut seen: HashSet<String> = HashSet::new();
+        while let Some(c) = cur {
+            if !seen.insert(c.clone()) {
+                break; // cycle guard
+            }
+            if let Some(name) = names.get(&c) {
+                parts.push(name.clone());
+            }
+            cur = parents.get(&c).cloned().flatten();
+        }
+        parts.reverse();
+        out.insert(id.clone(), parts.join(" / "));
+    }
+    Ok(out)
 }
 
 const EXPORT_COLS: &str = "e.id, e.import_ref, e.name, e.description, e.quantity, e.min_quantity,
@@ -73,6 +111,11 @@ pub fn export_rows(conn: &Connection, group_id: &str) -> AppResult<Vec<ExportRow
         },
     )?;
 
+    // Resolve effective locations and export the full hierarchical path.
+    let entity_ids: Vec<String> = rows.iter().map(|r| r.0.clone()).collect();
+    let effective = super::entities::resolve_effective_locations(conn, group_id, &entity_ids)?;
+    let paths = location_paths(conn, group_id)?;
+
     // tags and custom fields, batched (avoid N+1)
     let mut tags: HashMap<String, Vec<String>> = HashMap::new();
     let tag_rows = query_all(
@@ -88,32 +131,32 @@ pub fn export_rows(conn: &Connection, group_id: &str) -> AppResult<Vec<ExportRow
         tags.entry(eid).or_default().push(name);
     }
 
-    let mut fields: HashMap<String, Vec<(String, String)>> = HashMap::new();
+    let mut fields: HashMap<String, Vec<(String, String, String)>> = HashMap::new();
     let field_rows = query_all(
         conn,
-        "SELECT ef.entity_id, ef.name, ef.text_value, ef.number_value, ef.boolean_value
+        "SELECT ef.entity_id, ef.name, ef.type, ef.text_value, ef.number_value,
+                ef.boolean_value, ef.time_value
            FROM entity_fields ef
            JOIN entities e ON e.id = ef.entity_id
           WHERE e.group_id = ?1 ORDER BY ef.name",
         params![group_id],
         |r| {
             Ok::<_, rusqlite::Error>((
-                text(r, 0)?, text(r, 1)?, text(r, 2)?,
-                r.get::<_, f64>(3)?, from_bool(r.get(4)?),
+                text(r, 0)?, text(r, 1)?, text(r, 2)?, text(r, 3)?,
+                r.get::<_, f64>(4)?, from_bool(r.get(5)?), text(r, 6)?,
             ))
         },
     )?;
-    for (eid, name, text_v, num_v, bool_v) in field_rows {
-        let value = if !text_v.is_empty() {
-            text_v
-        } else if num_v != 0.0 {
-            num_v.to_string()
-        } else if bool_v {
-            "true".to_string()
-        } else {
-            String::new()
+    for (eid, name, kind, text_v, num_v, bool_v, time_v) in field_rows {
+        // Keep the declared type and the exact value: `0`, `false` and empty
+        // text must survive an export/import round-trip.
+        let value = match kind.as_str() {
+            "number" => num_v.to_string(),
+            "boolean" => bool_v.to_string(),
+            "time" => time_v,
+            _ => text_v,
         };
-        fields.entry(eid).or_default().push((name, value));
+        fields.entry(eid).or_default().push((name, kind, value));
     }
 
     Ok(rows
@@ -143,7 +186,11 @@ pub fn export_rows(conn: &Connection, group_id: &str) -> AppResult<Vec<ExportRow
             sold_price: r.19,
             sold_date: r.20,
             sold_notes: r.21,
-            location_name: r.22,
+            location_name: effective
+                .get(&id)
+                .and_then(|(loc_id, _)| paths.get(loc_id))
+                .cloned()
+                .unwrap_or_default(),
             tags: tags.remove(&id).unwrap_or_default(),
             fields: fields.remove(&id).unwrap_or_default(),
             }
@@ -162,11 +209,9 @@ pub fn resolve_location_path(
     if path.is_empty() {
         return Ok(None);
     }
-    let location_type = conn.query_row(
-        "SELECT id FROM entity_types WHERE group_id = ?1 AND is_location = 1 ORDER BY created_at LIMIT 1",
-        params![group_id],
-        |r| text(r, 0),
-    )?;
+    // Lazy seed: default types may have been deleted before any entity used
+    // them. `ensure_default_types` never returns QueryReturnedNoRows.
+    let (location_type, _) = super::taxonomy::ensure_default_types(conn, group_id)?;
     let now = super::now();
     let mut parent: Option<String> = None;
     let mut leaf = String::new();
@@ -246,7 +291,8 @@ pub struct ImportRow {
     pub sold_notes: String,
     pub location_path: String,
     pub tags: Vec<String>,
-    pub fields: Vec<(String, String)>,
+    /// (name, type, value), type from `HB.field.<name>#type`.
+    pub fields: Vec<(String, String, String)>,
 }
 
 impl Default for ImportRow {
@@ -284,12 +330,9 @@ pub fn upsert_row(
         None => (uuid::Uuid::new_v4().to_string(), true),
     };
 
-    // All items import as the group's default "Item" type.
-    let item_type = conn.query_row(
-        "SELECT id FROM entity_types WHERE group_id = ?1 AND is_location = 0 ORDER BY created_at LIMIT 1",
-        params![group_id],
-        |r| text(r, 0),
-    )?;
+    // All items import as the group's default "Item" type; recreate the seed
+    // if a user deleted it while the group had no items.
+    let (_, item_type) = super::taxonomy::ensure_default_types(conn, group_id)?;
 
     if created {
         conn.execute(
@@ -332,19 +375,39 @@ pub fn upsert_row(
 
     super::taxonomy::set_entity_tags(conn, &id, &tag_ids)?;
 
-    // custom fields: replace with parsed HB.field.* values
-    if !row.fields.is_empty() {
-        conn.execute("DELETE FROM entity_fields WHERE entity_id = ?1", params![id])?;
-        for (name, value) in &row.fields {
-            if value.is_empty() {
-                continue;
-            }
-            conn.execute(
-                "INSERT INTO entity_fields (id, entity_id, name, type, text_value, number_value, boolean_value)
-                 VALUES (?1, ?2, ?3, 'text', ?4, 0, 0)",
-                params![uuid::Uuid::new_v4().to_string(), id, name, value],
-            )?;
-        }
+    // Custom fields always mean "replace all": a re-import without
+    // `HB.field.*` columns must clear stale fields rather than keep them.
+    conn.execute("DELETE FROM entity_fields WHERE entity_id = ?1", params![id])?;
+    for (name, kind, value) in &row.fields {
+        let kind = match kind.as_str() {
+            "number" | "boolean" | "time" => kind.as_str(),
+            _ => "text",
+        };
+        let (text_v, num_v, bool_v, time_v) = match kind {
+            "number" => (
+                String::new(),
+                value.trim().parse::<f64>().unwrap_or(0.0),
+                false,
+                String::new(),
+            ),
+            "boolean" => (
+                String::new(),
+                0.0,
+                matches!(value.trim().to_ascii_lowercase().as_str(), "true" | "1" | "yes"),
+                String::new(),
+            ),
+            "time" => (String::new(), 0.0, false, value.clone()),
+            _ => (value.clone(), 0.0, false, String::new()),
+        };
+        conn.execute(
+            "INSERT INTO entity_fields
+                (id, entity_id, name, type, text_value, number_value, boolean_value, time_value)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                uuid::Uuid::new_v4().to_string(), id, name, kind,
+                text_v, num_v, bool_sql(bool_v), time_v
+            ],
+        )?;
     }
 
     Ok((id, created))

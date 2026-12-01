@@ -7,6 +7,7 @@ use salvo::prelude::*;
 use common::API_PREFIX;
 
 use crate::api::{attachments, csvio, entities, groups, maintenance, notifiers, system, taxonomy, users};
+use crate::auth::guard::api_not_found_handler;
 use crate::auth::middleware::AuthMiddleware;
 use crate::config::Config;
 use crate::db::Pool;
@@ -61,6 +62,46 @@ pub fn pool(depot: &Depot) -> &Pool {
 /// Only when a handler runs outside the state hoop — a programming error.
 pub fn config(depot: &Depot) -> &Config {
     depot.get_typed::<Config>().expect("state hoop must run first")
+}
+
+/// Global security response headers. `script-src 'unsafe-inline'` and
+/// `'wasm-unsafe-eval'` are required by Trunk's inline WASM bootstrap; all
+/// other content is same-origin only, and framing is denied.
+#[derive(Clone)]
+pub struct SecurityHeaders;
+
+#[async_trait]
+impl Handler for SecurityHeaders {
+    async fn handle(
+        &self,
+        _req: &mut salvo::Request,
+        _depot: &mut Depot,
+        res: &mut salvo::Response,
+        _ctrl: &mut FlowCtrl,
+    ) {
+        let headers = res.headers_mut();
+        headers.insert(
+            salvo::http::header::CONTENT_SECURITY_POLICY,
+            salvo::http::HeaderValue::from_static(
+                "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'; \
+                 style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; \
+                 font-src 'self' data:; connect-src 'self'; media-src 'self' blob:; \
+                 object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            ),
+        );
+        headers.insert(
+            salvo::http::header::X_CONTENT_TYPE_OPTIONS,
+            salvo::http::HeaderValue::from_static("nosniff"),
+        );
+        headers.insert(
+            salvo::http::header::X_FRAME_OPTIONS,
+            salvo::http::HeaderValue::from_static("DENY"),
+        );
+        headers.insert(
+            salvo::http::header::REFERRER_POLICY,
+            salvo::http::HeaderValue::from_static("strict-origin-when-cross-origin"),
+        );
+    }
 }
 
 /// Build CORS middleware from config.
@@ -202,13 +243,26 @@ pub fn router(pool: Pool, config: &Config) -> Router {
         .push(Router::with_path("statistics/by-tag").get(entities::stats_by_tag))
         .push(Router::with_path("statistics/value-over-time").get(entities::stats_value_over_time));
 
+    // Unmatched API paths must never be swallowed by the SPA fallback.
+    // Registered before the static router so `/api/v1/xxx` returns JSON 404.
+    let api_not_found = Router::with_path(API_PREFIX).push(
+        Router::with_path("{**rest}")
+            .get(api_not_found_handler)
+            .post(api_not_found_handler)
+            .put(api_not_found_handler)
+            .patch(api_not_found_handler)
+            .delete(api_not_found_handler),
+    );
+
     // static SPA hosting + history fallback (needs state hoop for static_dir)
     let static_router = crate::assets::static_router();
 
     Router::new()
+        .hoop(SecurityHeaders)
         .hoop(StateHoop::new(pool, config.clone()))
         .push(public_api)
         .push(api)
+        .push(api_not_found)
         .push(static_router)
         .push(Router::with_path("{**rest}").get(crate::assets::spa_fallback))
 }

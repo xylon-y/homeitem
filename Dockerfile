@@ -5,6 +5,7 @@ RUN rustup target add wasm32-unknown-unknown \
 WORKDIR /build
 COPY crates/common /build/crates/common
 COPY crates/frontend /build/crates/frontend
+COPY crates/backend/Cargo.toml /build/crates/backend/
 COPY Cargo.toml Cargo.lock /build/
 RUN cd crates/frontend && trunk build --release
 
@@ -14,6 +15,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock /build/
 COPY crates/common /build/crates/common
 COPY crates/backend /build/crates/backend
+COPY crates/frontend/Cargo.toml /build/crates/frontend/
 # 预置前端产物（rust-embed 编译期读取）
 COPY --from=frontend-builder /build/crates/frontend/dist /build/crates/frontend/dist
 RUN cargo build --release -p backend
