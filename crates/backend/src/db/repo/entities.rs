@@ -732,10 +732,9 @@ pub fn field_values(conn: &Connection, group_id: &str, name: &str) -> AppResult<
 
 /// Find an entity by its import_ref inside a group (for CSV upsert).
 ///
-/// Fallback: when the ref does not match any row, retry by primary id.
-/// This upgrades legacy rows whose `import_ref` column is still empty —
-/// their id was exported as `HB.import_ref` and now re-imports as an
-/// update instead of a duplicate create.
+/// 纯 ref 匹配：迁移 004 已把存量 `import_ref=''` 的行一次性回填为自身 id，
+/// 不再需要「按主键兜底」。保留兜底会让 `import_ref` 与主键语义重叠，导致
+/// 任意 CSV 行只要 ref 恰为某实体主键就静默整行覆盖（含位置行）。
 pub fn find_by_import_ref(
     conn: &Connection,
     group_id: &str,
@@ -744,30 +743,36 @@ pub fn find_by_import_ref(
     if import_ref.is_empty() {
         return Ok(None);
     }
-    let by_ref: Option<String> = query_optional(
-        conn,
-        "SELECT id FROM entities WHERE group_id = ?1 AND import_ref = ?2 LIMIT 1",
-        &[&group_id, &import_ref],
-        |r| text(r, 0),
-    )?;
-    if by_ref.is_some() {
-        return Ok(by_ref);
-    }
     query_optional(
         conn,
-        "SELECT id FROM entities WHERE group_id = ?1 AND id = ?2 LIMIT 1",
+        "SELECT id FROM entities WHERE group_id = ?1 AND import_ref = ?2 LIMIT 1",
         &[&group_id, &import_ref],
         |r| text(r, 0),
     )
 }
 
-/// Set the import_ref of an entity (CSV upsert bookkeeping).
-pub fn set_import_ref(conn: &Connection, id: &str, import_ref: &str) -> AppResult<()> {
+/// 两阶段回填 `HB.parent_import_ref`：父物品可能在本批次稍后才创建，故在
+/// 所有行 upsert 完后按 ref 解析并挂接。`Ok(false)` 表示 ref 未命中（调用方
+/// 记 warning 即可），不回滚整批导入；命中自身或成环时直接拒绝。
+pub fn link_import_parent(
+    conn: &Connection,
+    group_id: &str,
+    child_id: &str,
+    parent_ref: &str,
+) -> AppResult<bool> {
+    let parent_id = match find_by_import_ref(conn, group_id, parent_ref)? {
+        Some(id) => id,
+        None => return Ok(false),
+    };
+    if parent_id == child_id {
+        return Err(AppError::Validation("上级不能是自身".into()));
+    }
+    validate_parent_no_cycle(conn, group_id, child_id, Some(&parent_id))?;
     conn.execute(
-        "UPDATE entities SET import_ref = ?1, updated_at = ?2 WHERE id = ?3",
-        params![import_ref, super::now(), id],
+        "UPDATE entities SET parent_id = ?1, updated_at = ?2 WHERE id = ?3 AND group_id = ?4",
+        params![parent_id, super::now(), child_id, group_id],
     )?;
-    Ok(())
+    Ok(true)
 }
 
 /// Create an entity; caller must have validated references.
@@ -959,7 +964,8 @@ pub fn patch(
         )?;
     }
     if let Some(tags) = &req.tag_ids {
-        super::taxonomy::set_entity_tags(conn, id, tags)?;
+        // double_option: Some(None) = 显式 null = 清空；Some(Some(v)) = 替换。
+        super::taxonomy::set_entity_tags(conn, id, tags.as_deref().unwrap_or(&[]))?;
         conn.execute(
             "UPDATE entities SET updated_at = ?1 WHERE id = ?2 AND group_id = ?3",
             params![now, id, group_id],
@@ -1050,14 +1056,14 @@ pub fn duplicate(
     };
 
     conn.execute(
-        "INSERT INTO entities (id, group_id, name, description, quantity, min_quantity,
+        "INSERT INTO entities (id, group_id, import_ref, name, description, quantity, min_quantity,
                                asset_id, archived, insured, notes, parent_id, location_id,
                                sync_child_entity_locations, entity_type_id, serial_number,
                                model_number, manufacturer, lifetime_warranty, warranty_expires,
                                warranty_details, purchase_date, purchase_from, purchase_price,
                                sold_date, sold_to, sold_price, sold_notes, reminder_date,
                                reminder_note, created_at, updated_at)
-         SELECT ?1, group_id, ?2, description, quantity, min_quantity, asset_id, archived,
+         SELECT ?1, group_id, ?1, ?2, description, quantity, min_quantity, asset_id, archived,
                 insured, notes, parent_id, location_id, sync_child_entity_locations,
                 entity_type_id, serial_number, model_number, manufacturer, lifetime_warranty,
                 warranty_expires, warranty_details, purchase_date, purchase_from,
@@ -1283,7 +1289,9 @@ pub fn validate_patch_refs(
             return Err(AppError::Validation("上级位置不存在".into()));
         }
     }
-    for tid in req.tag_ids.iter().flatten() {
+    // tag_ids 也是 double_option：Option<Option<Vec<String>>> →
+    // iter().flatten().flatten() 得到 &String；仅校验「带值」分支。
+    for tid in req.tag_ids.iter().flatten().flatten() {
         let ok: i64 = conn.query_row(
             "SELECT COUNT(*) FROM tags WHERE id = ?1 AND group_id = ?2",
             params![tid, group_id],

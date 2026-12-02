@@ -189,7 +189,14 @@ homeitem/
 
 ### 6.3 CSV 兼容
 
-`HB.*` 列名与上游一致；导出额外写 `HB.field.<名称>#type` 保留字段类型，`HB.location` 为完整层级路径；导入去除 UTF-8 BOM，重新导入整体替换自定义字段。导入导出不含附件。
+列名以**上游代码**为准（`io_row.go` 的 csv tag + `io_sheet.go` 的 `primaryCSVTag`）；上游官方文档页滞后于代码，仅作为历史文件方言兼容面保留。
+
+- canonical 列：`HB.import_ref`、`HB.name`、`HB.purchase_date` / `HB.sold_date`（旧 `HB.purchase_time` / `HB.sold_time` 仍可导入）、`HB.archived`、`HB.parent_import_ref`、`HB.tags`、`HB.location`、`HB.field.<名称>`；`HB.url` 是上游导航元数据，明确忽略且不告警。
+- 类型提示列用 `HB.type.<名称>`（旧 `HB.field.<名称>#type` 仍可读）。上游 `indexHeaders` 以 `HasPrefix(h, "HB.field")`（无点号）判定自定义字段，任何以 `HB.field` 开头的伴随列都会在上游生成垃圾字段，`#type` 命名空间已废弃。
+- 标签：上游代码 `parseSeparatedString(s, ";")` 只按分号切，`HB.tags` / `HB.labels` 同口径；历史 `HB.label` 按逗号切。导出分隔符 `; `、位置路径 ` / ` 与上游 `String()` 逐字节一致。
+- 日期四种格式（`YYYY-MM-DD` / `MM/DD/YYYY` / `YYYY/MM/DD` / RFC3339）与上游 `types.DateFromString` 等价；导出写 UTF-8 BOM、导入剥 BOM；文本列公式转义与还原对齐上游 `csvNeedsNeutralizing` 的 `TrimLeft("'")`。
+- 缺列语义：`ImportRow` 的 `has_location` / `has_tags` / `has_fields` 与 `archived: Option<bool>` 区分「列缺失 = 保留 DB 原值」与「列出现但为空 = 整体替换/清空」。未识别列收集后统一告警，不再静默丢弃。
+- `HB.parent_import_ref` 在全表 upsert 后按 ref 两阶段回填 parent_id，带自引用/成环校验。导入导出不含附件。
 
 ### 6.4 前端路由
 

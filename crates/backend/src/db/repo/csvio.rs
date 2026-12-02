@@ -36,6 +36,9 @@ pub struct ExportRow {
     pub sold_notes: String,
     pub location_name: String,
     pub tags: Vec<String>,
+    pub archived: bool,
+    /// 父物品的 import_ref（仅物品→物品；上游 `HB.parent_import_ref`）。
+    pub parent_import_ref: String,
     /// (name, type, value) — type is one of text|number|boolean|time.
     pub fields: Vec<(String, String, String)>,
 }
@@ -80,7 +83,11 @@ fn location_paths(conn: &Connection, group_id: &str) -> AppResult<HashMap<String
 const EXPORT_COLS: &str = "e.id, e.import_ref, e.name, e.description, e.quantity, e.min_quantity,
     e.asset_id, e.insured, e.serial_number, e.model_number, e.manufacturer, e.notes,
     e.purchase_from, e.purchase_price, e.purchase_date, e.lifetime_warranty,
-    e.warranty_expires, e.warranty_details, e.sold_to, e.sold_price, e.sold_date, e.sold_notes";
+    e.warranty_expires, e.warranty_details, e.sold_to, e.sold_price, e.sold_date, e.sold_notes,
+    e.archived,
+    COALESCE((SELECT CASE WHEN p.import_ref <> '' THEN p.import_ref ELSE p.id END
+                FROM entities p JOIN entity_types pt ON pt.id = p.entity_type_id
+               WHERE p.id = e.parent_id AND pt.is_location = 0), '')";
 
 /// All non-location items of a group for export.
 pub fn export_rows(conn: &Connection, group_id: &str) -> AppResult<Vec<ExportRow>> {
@@ -106,7 +113,8 @@ pub fn export_rows(conn: &Connection, group_id: &str) -> AppResult<Vec<ExportRow
                 r.get::<_, Option<String>>(16)?, text(r, 17)?,
                 text(r, 18)?, r.get::<_, f64>(19)?,
                 r.get::<_, Option<String>>(20)?, text(r, 21)?,
-                text(r, 22)?,
+                from_bool(r.get(22)?), text(r, 23)?,
+                text(r, 24)?,
             ))
         },
     )?;
@@ -192,6 +200,8 @@ pub fn export_rows(conn: &Connection, group_id: &str) -> AppResult<Vec<ExportRow
                 .cloned()
                 .unwrap_or_default(),
             tags: tags.remove(&id).unwrap_or_default(),
+            archived: r.22,
+            parent_import_ref: r.23,
             fields: fields.remove(&id).unwrap_or_default(),
             }
         })
@@ -267,6 +277,7 @@ pub fn resolve_tag(conn: &Connection, group_id: &str, name: &str) -> AppResult<S
 }
 
 /// A row parsed from CSV, ready to upsert.
+#[derive(Debug)]
 pub struct ImportRow {
     pub import_ref: String,
     pub name: String,
@@ -291,7 +302,15 @@ pub struct ImportRow {
     pub sold_notes: String,
     pub location_path: String,
     pub tags: Vec<String>,
-    /// (name, type, value), type from `HB.field.<name>#type`.
+    /// `None` = 导出的 CSV 没有该列（更新时保留 DB 原值）；`Some(v)` = 显式覆盖。
+    pub archived: Option<bool>,
+    /// 上游 `HB.parent_import_ref`：批次内全部行 upsert 后再两阶段回填 parent_id。
+    pub parent_import_ref: String,
+    /// 「列出现」标志：区分「列缺失 = 保留原值」与「列出现但为空 = 清空」。
+    pub has_location: bool,
+    pub has_tags: bool,
+    pub has_fields: bool,
+    /// (name, type, value), 类型来自 `HB.type.<name>`（兼容旧 `HB.field.<name>#type`）。
     pub fields: Vec<(String, String, String)>,
 }
 
@@ -305,7 +324,10 @@ impl Default for ImportRow {
             purchase_from: String::new(), purchase_price: 0.0, purchase_date: None,
             lifetime_warranty: false, warranty_expires: None, warranty_details: String::new(),
             sold_to: String::new(), sold_price: 0.0, sold_date: None, sold_notes: String::new(),
-            location_path: String::new(), tags: Vec::new(), fields: Vec::new(),
+            location_path: String::new(), tags: Vec::new(),
+            archived: None, parent_import_ref: String::new(),
+            has_location: false, has_tags: false, has_fields: false,
+            fields: Vec::new(),
         }
     }
 }
@@ -317,11 +339,9 @@ pub fn upsert_row(
     row: &ImportRow,
 ) -> AppResult<(String, bool)> {
     let now = super::now();
-    // `find_by_import_ref` also falls back to a primary-id match, so exports
-    // of rows whose stored `import_ref` is still empty re-import as updates.
-    // The UPDATE branch below then writes `row.import_ref` (= the row's own
-    // id in that case) into the `import_ref` column, closing the legacy gap
-    // for every future import.
+    // 迁移 004 已把存量 `import_ref=''` 的行回填为自身 id，`find_by_import_ref`
+    // 也移除了按 id 兜底，因此这里恢复为纯 ref 匹配：不再有「CSV 的 ref 恰好
+    // 等于某实体主键就静默整行覆盖」的路径。
     let existing = super::entities::find_by_import_ref(conn, group_id, &row.import_ref)?;
     let location_id = super::csvio::resolve_location_path(conn, group_id, &row.location_path)?;
     let tag_ids: Vec<String> = row
@@ -342,47 +362,58 @@ pub fn upsert_row(
     if created {
         conn.execute(
             "INSERT INTO entities
-               (id, group_id, name, description, quantity, min_quantity, asset_id, insured,
+               (id, group_id, name, description, quantity, min_quantity, asset_id, archived, insured,
                 serial_number, model_number, manufacturer, notes, entity_type_id, location_id,
                 purchase_from, purchase_price, purchase_date, lifetime_warranty,
                 warranty_expires, warranty_details, sold_to, sold_price, sold_date, sold_notes,
                 import_ref, created_at, updated_at)
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,
-                     ?19,?20,?21,?22,?23,?24,?25,?26,?26)",
+                     ?19,?20,?21,?22,?23,?24,?25,?26,?27,?27)",
             params![
                 id, group_id, row.name, row.description, row.quantity, row.min_quantity,
-                row.asset_id, bool_sql(row.insured), row.serial_number, row.model_number,
-                row.manufacturer, row.notes, item_type, location_id,
+                row.asset_id, bool_sql(row.archived.unwrap_or(false)), bool_sql(row.insured),
+                row.serial_number, row.model_number, row.manufacturer, row.notes, item_type, location_id,
                 row.purchase_from, row.purchase_price, row.purchase_date, bool_sql(row.lifetime_warranty),
                 row.warranty_expires, row.warranty_details, row.sold_to, row.sold_price,
                 row.sold_date, row.sold_notes, row.import_ref, now
             ],
         )?;
     } else {
+        // 列缺失（has_*=false）时用 CASE 保留 DB 原值；列出现但为空时写 NULL /
+        // 清空关联数据。`archived` 用 Option 区分同样的两种语义。
         conn.execute(
             "UPDATE entities SET
                 name=?1, description=?2, quantity=?3, min_quantity=?4, asset_id=?5, insured=?6,
-                serial_number=?7, model_number=?8, manufacturer=?9, notes=?10, location_id=?11,
-                purchase_from=?12, purchase_price=?13, purchase_date=?14, lifetime_warranty=?15,
-                warranty_expires=?16, warranty_details=?17, sold_to=?18, sold_price=?19,
-                sold_date=?20, sold_notes=?21, import_ref=?22, updated_at=?23
-              WHERE id=?24 AND group_id=?25",
+                serial_number=?7, model_number=?8, manufacturer=?9, notes=?10,
+                location_id=CASE WHEN ?11 THEN ?12 ELSE location_id END,
+                purchase_from=?13, purchase_price=?14, purchase_date=?15, lifetime_warranty=?16,
+                warranty_expires=?17, warranty_details=?18, sold_to=?19, sold_price=?20,
+                sold_date=?21, sold_notes=?22, import_ref=?23,
+                archived=CASE WHEN ?24 THEN ?25 ELSE archived END,
+                updated_at=?26
+              WHERE id=?27 AND group_id=?28",
             params![
                 row.name, row.description, row.quantity, row.min_quantity, row.asset_id,
                 bool_sql(row.insured), row.serial_number, row.model_number, row.manufacturer,
-                row.notes, location_id, row.purchase_from, row.purchase_price, row.purchase_date,
+                row.notes, bool_sql(row.has_location), location_id,
+                row.purchase_from, row.purchase_price, row.purchase_date,
                 bool_sql(row.lifetime_warranty), row.warranty_expires, row.warranty_details,
                 row.sold_to, row.sold_price, row.sold_date, row.sold_notes, row.import_ref,
+                bool_sql(row.archived.is_some()), bool_sql(row.archived.unwrap_or(false)),
                 now, id, group_id
             ],
         )?;
     }
 
-    super::taxonomy::set_entity_tags(conn, &id, &tag_ids)?;
+    // 缺 HB.tags 列 = 保留既有标签；列出现（哪怕为空）= 整体替换。
+    if row.has_tags || created {
+        super::taxonomy::set_entity_tags(conn, &id, &tag_ids)?;
+    }
 
-    // Custom fields always mean "replace all": a re-import without
-    // `HB.field.*` columns must clear stale fields rather than keep them.
-    conn.execute("DELETE FROM entity_fields WHERE entity_id = ?1", params![id])?;
+    // 缺 HB.field.* 列 = 保留既有字段；列出现（哪怕全空）= 整体替换。
+    if row.has_fields || created {
+        conn.execute("DELETE FROM entity_fields WHERE entity_id = ?1", params![id])?;
+    }
     for (name, kind, value) in &row.fields {
         let kind = match kind.as_str() {
             "number" | "boolean" | "time" => kind.as_str(),
@@ -448,19 +479,18 @@ mod tests {
     }
 
     #[test]
-    fn upsert_matches_by_id_fallback_then_persists_ref() {
+    fn upsert_matches_backfilled_ref_then_persists() {
         let conn = mem_conn();
-        // 存量行：import_ref 为空（旧版 create 不写锚点），id = "legacy-1"。
-        seed_item(&conn, "legacy-1", "旧物品", "");
+        // 迁移 004 已把存量行的空 ref 回填为自身 id（id = "legacy-1"）。
+        seed_item(&conn, "legacy-1", "旧物品", "legacy-1");
         let row = ImportRow {
             import_ref: "legacy-1".into(),
             name: "旧物品(导入)".into(),
             ..Default::default()
         };
         let (id, created) = upsert_row(&conn, "g1", &row).unwrap();
-        assert!(!created, "按 id 兜底命中存量行，不得新建");
+        assert!(!created, "ref 直查命中迁移回填的行，不得新建");
         assert_eq!(id, "legacy-1");
-        // UPDATE 分支已把 import_ref 列回填，后续导入走 ref 直查。
         let stored: String = conn
             .query_row("SELECT import_ref FROM entities WHERE id = 'legacy-1'", [], |r| r.get(0))
             .unwrap();
@@ -470,14 +500,18 @@ mod tests {
     }
 
     #[test]
-    fn upsert_ref_miss_falls_back_to_id_match() {
+    fn upsert_ref_miss_does_not_fall_back_to_id() {
         let conn = mem_conn();
-        // ref 列存的是另一个值，但行 id 与导入 ref 相同 —— 同组内仍按 id 兜底命中。
+        // ref 列存的是另一个值，但行 id 与导入 ref 相同 —— 不得按 id 兜底覆盖。
         seed_item(&conn, "row-1", "物品一", "other-ref");
-        let row = ImportRow { import_ref: "row-1".into(), name: "物品一".into(), ..Default::default() };
+        let row = ImportRow { import_ref: "row-1".into(), name: "被覆盖的名字".into(), ..Default::default() };
         let (id, created) = upsert_row(&conn, "g1", &row).unwrap();
-        assert!(!created);
-        assert_eq!(id, "row-1");
+        assert!(created, "无 id 兜底：未知 ref 必须新建");
+        assert_ne!(id, "row-1");
+        let original: String = conn
+            .query_row("SELECT name FROM entities WHERE id = 'row-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(original, "物品一", "既有实体不得被静默改写");
     }
 
     #[test]
@@ -497,5 +531,100 @@ mod tests {
         let row = ImportRow { import_ref: String::new(), name: "无锚点".into(), ..Default::default() };
         let (_, created) = upsert_row(&conn, "g1", &row).unwrap();
         assert!(created, "空 ref 不允许按 id 兜底（ref 就是 id 的极端自匹配）");
+    }
+
+    fn seed_with_location_tags_and_field(conn: &Connection) -> (String, String) {
+        seed_item(conn, "row-1", "物品一", "ref-1");
+        let loc = super::resolve_location_path(conn, "g1", "Home / Office").unwrap().unwrap();
+        let tag = super::resolve_tag(conn, "g1", "家电").unwrap();
+        conn.execute(
+            "UPDATE entities SET location_id = ?1 WHERE id = 'row-1'",
+            params![loc],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO entity_tags (entity_id, tag_id) VALUES ('row-1', ?1)",
+            params![tag],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO entity_fields (id, entity_id, name, type, text_value)
+             VALUES ('f-1', 'row-1', '备注', 'text', '原值')",
+            [],
+        ).unwrap();
+        (loc, tag)
+    }
+
+    #[test]
+    fn upsert_missing_columns_keep_location_tags_and_fields() {
+        let conn = mem_conn();
+        let (loc, _) = seed_with_location_tags_and_field(&conn);
+        let row = ImportRow {
+            import_ref: "ref-1".into(),
+            name: "改名".into(),
+            ..Default::default()
+        };
+        upsert_row(&conn, "g1", &row).unwrap();
+        let stored: Option<String> = conn
+            .query_row("SELECT location_id FROM entities WHERE id = 'row-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, Some(loc), "缺 HB.location 列必须保留原位置");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entity_tags WHERE entity_id = 'row-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "缺 HB.tags 列必须保留原标签");
+        let f: String = conn
+            .query_row("SELECT text_value FROM entity_fields WHERE entity_id = 'row-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(f, "原值", "缺 HB.field.* 列必须保留原字段");
+    }
+
+    #[test]
+    fn upsert_present_empty_columns_clear_location_tags_and_fields() {
+        let conn = mem_conn();
+        seed_with_location_tags_and_field(&conn);
+        let row = ImportRow {
+            import_ref: "ref-1".into(),
+            name: "改名".into(),
+            has_location: true,
+            has_tags: true,
+            has_fields: true,
+            ..Default::default()
+        };
+        upsert_row(&conn, "g1", &row).unwrap();
+        let stored: Option<String> = conn
+            .query_row("SELECT location_id FROM entities WHERE id = 'row-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, None, "列出现但为空 = 清空位置");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entity_tags WHERE entity_id = 'row-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "列出现但为空 = 清空标签");
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entity_fields WHERE entity_id = 'row-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0, "列出现但为空 = 清空字段");
+    }
+
+    #[test]
+    fn upsert_archived_respects_column_presence() {
+        let conn = mem_conn();
+        seed_item(&conn, "row-1", "物品一", "ref-1");
+        let archived = |conn: &Connection| -> i64 {
+            conn.query_row("SELECT archived FROM entities WHERE id = 'row-1'", [], |r| r.get(0)).unwrap()
+        };
+        upsert_row(&conn, "g1", &ImportRow {
+            import_ref: "ref-1".into(), name: "物品一".into(), archived: Some(true),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(archived(&conn), 1, "显式 HB.archived=true 必须落库");
+        upsert_row(&conn, "g1", &ImportRow {
+            import_ref: "ref-1".into(), name: "物品一".into(), archived: None,
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(archived(&conn), 1, "缺 HB.archived 列必须保留原值");
+        upsert_row(&conn, "g1", &ImportRow {
+            import_ref: "ref-1".into(), name: "物品一".into(), archived: Some(false),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(archived(&conn), 0, "显式 false 必须覆盖，不能用 Option 丢语义");
     }
 }
