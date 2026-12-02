@@ -206,6 +206,11 @@ CREATE INDEX idx_users_name ON users(name COLLATE NOCASE);
 -- separate from free text so CSV round-trips do not flatten it.
 ALTER TABLE entity_fields ADD COLUMN time_value TEXT NOT NULL DEFAULT '';
 CREATE INDEX idx_entity_fields_type ON entity_fields(entity_id, type);
+"#), ("004_import_ref_backfill", r#"
+-- 一次性回填存量空锚点：导出用 import_ref（为空时回落 id），回填后
+-- find_by_import_ref 可恢复为纯 ref 匹配，避免按主键兜底静默覆盖实体。
+UPDATE entities SET import_ref = id WHERE import_ref = '';
+CREATE INDEX IF NOT EXISTS idx_entities_import_ref ON entities(group_id, import_ref);
 "#)];
 
 /// Apply all pending migrations.

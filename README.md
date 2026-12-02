@@ -26,9 +26,9 @@
 - 附件上传（multipart），照片自动设为主图，画廊展示与删除，媒体链接支持 7 天媒体令牌；上传按扩展名做 MIME 白名单校验，下载固定安全 MIME 并强制 `nosniff`
 - 保养/维护记录（scheduled / completed，含独立管理页面）
 - 搜索与筛选：多关键词 AND 全文搜索（名称/序列号/备注/标签名/自定义字段值），标签（含子标签展开）、类型、位置（按有效位置，含继承）、仅带照片、低库存、排序分页。字段值精确过滤（`fields` 参数）尚未实现，仍为契约预留
-- **CSV / TSV 导入导出**（与上游 HomeBox 的 `HB.*` 列格式兼容）：
-  - 导出：一键下载全部物品，含 `HB.import_ref`、`HB.location`、`HB.label`、`HB.field.*` 自定义字段；位置导出为完整层级路径，字段额外输出 `HB.field.<名称>#type` 以保留 `number` / `boolean` / `time` 类型（含 `0`、`false`）
-  - 导入：自动识别 CSV/TSV 分隔符与 UTF-8 BOM，支持预览、按 `HB.import_ref` 去重更新（upsert）、`HB.location` 嵌套路径（如 `Home / Office / Desk`）自动建层级、标签自动创建；重新导入会整体替换自定义字段（不含字段列时清空旧字段）
+- **CSV / TSV 导入导出**（与上游 HomeBox **代码口径**的 `HB.*` 列格式对齐，另兼容其文档口径的历史列名）：
+  - 导出：一键下载全部物品，含 `HB.import_ref`、`HB.location`、`HB.tags`、`HB.archived`、`HB.parent_import_ref` 与 `HB.field.*` 自定义字段；位置导出为完整层级路径，日期写 canonical `HB.purchase_date` / `HB.sold_date`，字段类型另以 `HB.type.<名称>` 提示列保留（`number` / `boolean` / `time`；该前缀不以 `HB.field` 开头，不会在上游生成垃圾字段）
+  - 导入：自动识别 CSV/TSV 分隔符与 UTF-8 BOM（导出也带 BOM），支持预览、按 `HB.import_ref` 去重更新（upsert）、`HB.location` 嵌套路径（如 `Home / Office / Desk`）自动建层级、标签自动创建、`HB.archived` 归档状态与 `HB.parent_import_ref` 物品父子关系（全表导入后两阶段回填）；未识别列会给出「已忽略未知列」警告；文本列以 `'` 前缀防公式注入并在导入时还原
   - 接口：`GET /entities/export`、`POST /entities/import`、`POST /entities/import/preview`
 
 ### 提醒与统计
@@ -47,25 +47,28 @@ API Key、物品/标签模板、标签打印、二维码/AR、密码重置、ZIP
 
 ## CSV 导入格式
 
-列名与上游 HomeBox 一致（`HB.` 前缀，大小写敏感，顺序任意，除 `HB.name` 外均可省略）。支持 CSV（逗号）与 TSV（制表符），扩展名不影响识别。
+列名与上游 HomeBox **代码**口径一致（`HB.` 前缀，大小写敏感，顺序任意，除 `HB.name` 外均可省略），并兼容上游文档口径的历史列名。支持 CSV（逗号）与 TSV（制表符），扩展名不影响识别。
 
 | 列 | 说明 |
 |---|---|
 | `HB.import_ref` | 去重键（≤100 字符）。已存在则**更新**该物品，否则新建。强烈建议填写 |
 | `HB.name` | 物品名称（必填，缺失行会跳过） |
 | `HB.location` | 位置路径，支持 `Home / Office / Desk` 嵌套自动创建 |
-| `HB.label` | 标签，逗号分隔，可引用已有或新建 |
-| `HB.field.名称` | 自定义字段，如 `HB.field.Serial Number` |
-| `HB.field.名称#type` | 字段类型提示：`text`（默认）/ `number` / `boolean` / `time`；由本项目的导出器生成 |
+| `HB.tags` / `HB.labels` | 标签，**分号**分隔（上游代码口径，如 `家电; 备用`），可引用已有或新建；标签名本身可含逗号或 `/` |
+| `HB.label` | 历史列名（上游文档口径），**逗号**分隔，仅为兼容旧文件保留 |
+| `HB.field.名称` | 自定义字段，如 `HB.field.Serial Number`；字段名本身可含 `#type` |
+| `HB.type.名称` | 字段类型提示：`text`（默认）/ `number` / `boolean` / `time`；由本项目导出器生成。旧 `HB.field.名称#type` 仍可读取，但不再写出 |
 | `HB.quantity` / `HB.min_quantity` | 数量 / 最低库存（数字） |
-| `HB.purchase_price` / `HB.purchase_time` | 购价 / 购买日期（`YYYY-MM-DD`） |
+| `HB.purchase_price` / `HB.purchase_date` | 购价 / 购买日期；旧列名 `HB.purchase_time` 仍接受 |
+| `HB.archived` | 归档状态：`true/false`、`yes/no`、`1/0`。列缺失时更新保留原值，显式给出则覆盖 |
+| `HB.parent_import_ref` | 父物品的 `HB.import_ref`，表达物品→物品层级；全表导入后两阶段回填，未命中会给出警告 |
 | `HB.serial_number` / `HB.model_number` / `HB.manufacturer` | 序列号 / 型号 / 厂商 |
 | `HB.description` / `HB.notes` | 描述 / 备注 |
 | `HB.insured` / `HB.lifetime_warranty` | 布尔：`true/false`、`yes/no`、`1/0`（大小写不敏感） |
 | `HB.warranty_expires` / `HB.warranty_details` | 保修到期 / 保修详情 |
-| `HB.sold_to` / `HB.sold_price` / `HB.sold_time` / `HB.sold_notes` | 售出信息 |
+| `HB.sold_to` / `HB.sold_price` / `HB.sold_date` / `HB.sold_notes` | 售出信息；旧列名 `HB.sold_time` 仍接受 |
 
-**注意**：导入导出不含附件，附件需在导入后单独上传。位置路径用 `/` 分隔，标签名本身可含 `/`（用逗号分隔标签）。
+**注意**：导入导出不含附件，附件需在导入后单独上传。位置路径用 `/` 分隔。日期接受 `YYYY-MM-DD`、`MM/DD/YYYY`、`YYYY/MM/DD` 与 RFC3339 四种格式（与上游 `types.DateFromString` 一致）。**缺列 = 保留数据库原值；列出现但为空 = 清空**（位置 / 标签 / 字段 / 归档）。文本列以 `'` 前缀防公式注入，导入时对称还原；未识别列会给出「已忽略未知列」警告。
 
 ## 开发
 
