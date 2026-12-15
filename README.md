@@ -2,6 +2,8 @@
 
 > 中文优先的家庭物品管理系统（Home Inventory）。单容器部署、纯 Rust 实现。
 
+> 版本变更与升级注意事项见 [CHANGELOG.md](CHANGELOG.md)。
+
 基于开源项目 [HomeBox](https://github.com/sysadminsmedia/homebox) 的功能设计，使用 Rust 技术栈重写实现。上游使用 Go + Vue + SQLite，本项目使用：
 
 - **后端**：[Salvo](https://salvo.rs) 1.2（HTTP 框架）+ rusqlite（SQLite, bundled）+ r2d2 连接池 + Argon2id 密码哈希 + JWT（双令牌：API 令牌 / 媒体令牌）
@@ -48,6 +50,8 @@ API Key、物品/标签模板、标签打印、二维码/AR、密码重置、ZIP
 ## CSV 导入格式
 
 列名与上游 HomeBox **代码**口径一致（`HB.` 前缀，大小写敏感，顺序任意，除 `HB.name` 外均可省略），并兼容上游文档口径的历史列名。支持 CSV（逗号）与 TSV（制表符），扩展名不影响识别。
+
+> **格式变更提示**：CSV 导出格式有破坏性变更——类型提示列改为 `HB.type.<名称>`（旧 `HB.field.<名>#type` 不再写出）、日期列改为 canonical 的 `HB.purchase_date` / `HB.sold_date`，并新增 `HB.archived` / `HB.parent_import_ref` 列。**旧格式 CSV 仍可导入**。数据库迁移 004 不可逆，**升级前请备份数据库**，建议先在测试库验证。详见 [CHANGELOG.md](CHANGELOG.md)。
 
 | 列 | 说明 |
 |---|---|
