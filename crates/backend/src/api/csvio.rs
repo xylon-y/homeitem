@@ -12,14 +12,18 @@ use crate::router;
 
 /// Standard export columns (order matters for the file layout).
 ///
-/// 标签列写 `HB.tags`（上游 #1192 起的现行口径，分号分隔）；导入侧仍
-/// 兼容旧 `HB.labels` 与本项目历史 `HB.label` 列名。
+/// 列名以上游**代码**为准（`io_row.go` 的 csv tag + `io_sheet.go` 的
+/// `primaryCSVTag`）：日期写 canonical `HB.purchase_date` / `HB.sold_date`，
+/// 并携带 `HB.archived` 与 `HB.parent_import_ref`。标签列写 `HB.tags`
+/// （上游 `TagString.String()` 用 `"; "`）；导入侧仍兼容旧 `HB.labels`、
+/// 上游文档口径的 `HB.label` 与旧日期列名 `HB.purchase_time` / `HB.sold_time`。
 const STD_COLS: &[&str] = &[
     "HB.import_ref", "HB.name", "HB.description", "HB.quantity", "HB.min_quantity",
     "HB.asset_id", "HB.insured", "HB.serial_number", "HB.model_number", "HB.manufacturer",
-    "HB.notes", "HB.purchase_from", "HB.purchase_price", "HB.purchase_time",
+    "HB.notes", "HB.purchase_from", "HB.purchase_price", "HB.purchase_date",
     "HB.lifetime_warranty", "HB.warranty_expires", "HB.warranty_details",
-    "HB.sold_to", "HB.sold_price", "HB.sold_time", "HB.sold_notes", "HB.location", "HB.tags",
+    "HB.sold_to", "HB.sold_price", "HB.sold_date", "HB.sold_notes", "HB.location", "HB.tags",
+    "HB.archived", "HB.parent_import_ref",
 ];
 
 /// UTF-8 BOM so Excel opens the export with the right encoding (中文不乱码)。
@@ -35,11 +39,15 @@ fn date_only(ts: Option<&str>) -> String {
 /// with `=`, `+`, `-`, `@`, TAB or CR is written with a leading `'` so the
 /// cell is read as literal text. 导入侧 `restore_formula` 对称还原。
 ///
+/// 判定兼容性以上游**代码**为准（`csv_formula.go`）：其 `csvNeedsNeutralizing`
+/// 先 `TrimLeft(s, "'")` 剥掉所有前导引号再判触发符，所以用户手打的
+/// `'=1+1` 也要补一层引号（`''=1+1`）才能往返无损。上游官方文档页滞后于代码。
 /// 只用于文本列；数字列（quantity / price / asset_id）直接走 `to_string`，
 /// 因此 `-5` 这类负数金额不会被误伤（与上游 csv_formula 防护口径一致）。
 fn escape_formula(value: &str) -> String {
+    let trimmed = value.trim_start_matches('\'');
     let dangerous = matches!(
-        value.chars().next(),
+        trimmed.chars().next(),
         Some('=' | '+' | '-' | '@' | '\t' | '\r')
     );
     if dangerous {
@@ -49,15 +57,15 @@ fn escape_formula(value: &str) -> String {
     }
 }
 
-/// Reverse of `escape_formula` (mirrors upstream `restoreCSVCell`): strips
-/// the neutralizing quote when — and only when — the rest still looks like a
-/// formula trigger. A user-typed `'text` without a trigger stays untouched,
-/// and every value survives an export/import round trip unchanged.
+/// Reverse of `escape_formula`：与上游 `restoreCSVCell` 等价 —— 仅当剥掉一层
+/// 前导 `'` 后的剩余串（再剥掉所有前导 `'`）仍以触发符开头时，才剥掉一层引号。
+/// 于是 `''=1+1` → `'=1+1`，而用户手打的 `'普通文本` 保持不变，往返无损。
 fn restore_formula(value: &str) -> String {
     if value.len() > 1 && value.starts_with('\'') {
         let rest = &value[1..];
+        let trimmed = rest.trim_start_matches('\'');
         if matches!(
-            rest.chars().next(),
+            trimmed.chars().next(),
             Some('=' | '+' | '-' | '@' | '\t' | '\r')
         ) {
             return rest.to_string();
@@ -80,11 +88,13 @@ fn build_csv(rows: &[ExportRow]) -> AppResult<Vec<u8>> {
 
     let mut wtr = csv::WriterBuilder::new().from_writer(Vec::new());
     let mut header: Vec<String> = STD_COLS.iter().map(|s| s.to_string()).collect();
-    // Emit a companion `#type` column per field so number/boolean/time
-    // values are not flattened to text on a round-trip.
+    // 类型提示列改用 `HB.type.<name>`：上游 `indexHeaders` 以
+    // `HasPrefix(h, "HB.field")`（注意无点号）判定自定义字段，任何
+    // `HB.field.*#type` 都会在上游生成垃圾字段；`HB.type.` 不在该前缀内。
+    // 值列仍是上游 canonical `HB.field.<name>`（名字本身可含 `#type`）。
     for name in &field_names {
         header.push(format!("HB.field.{name}"));
-        header.push(format!("HB.field.{name}#type"));
+        header.push(format!("HB.type.{name}"));
     }
     wtr.write_record(&header)
         .map_err(|e| AppError::Internal(format!("csv header: {e}")))?;
@@ -119,11 +129,18 @@ fn build_csv(rows: &[ExportRow]) -> AppResult<Vec<u8>> {
             escape_formula(&row.sold_notes),
             escape_formula(&row.location_name),
             escape_formula(&row.tags.join("; ")),
+            row.archived.to_string(),
+            escape_formula(&row.parent_import_ref),
         ];
         for name in &field_names {
             match fields.get(name.as_str()) {
                 Some((kind, value)) => {
-                    rec.push(escape_formula(value));
+                    // 数字/布尔字段值是字面量，不加 `'` 前缀（与标准数字列一致）。
+                    if matches!(*kind, "number" | "boolean") {
+                        rec.push((*value).to_string());
+                    } else {
+                        rec.push(escape_formula(value));
+                    }
                     rec.push((*kind).to_string());
                 }
                 None => {
@@ -218,20 +235,64 @@ fn parse_date(s: &str) -> Option<String> {
     None
 }
 
-fn parse_f64(s: &str) -> f64 {
-    s.trim().parse().unwrap_or(0.0)
+/// 解析浮点列；原值非空但无法解析时产生一条 warning（返回 failed=true）。
+fn parse_f64_checked(
+    s: &str,
+    col: &str,
+    row_no: usize,
+    warnings: &mut Vec<String>,
+) -> (f64, bool) {
+    let t = s.trim();
+    match t.parse::<f64>() {
+        Ok(v) => (v, false),
+        Err(_) => {
+            let failed = !t.is_empty();
+            if failed {
+                warnings.push(format!("第 {} 行 {} 无法解析: {t}", row_no + 2, col));
+            }
+            (0.0, failed)
+        }
+    }
 }
 
-fn parse_asset_id(s: &str) -> i64 {
-    let cleaned = s.trim().replace('-', "");
-    cleaned.parse().unwrap_or(0)
+/// 解析资产 ID（允许千分位里的 `-`）；失败时同样产生 warning。
+fn parse_asset_id_checked(s: &str, row_no: usize, warnings: &mut Vec<String>) -> i64 {
+    let t = s.trim();
+    let cleaned = t.replace('-', "");
+    match cleaned.parse::<i64>() {
+        Ok(v) => v,
+        Err(_) => {
+            if !t.is_empty() {
+                warnings.push(format!("第 {} 行 HB.asset_id 无法解析: {t}", row_no + 2));
+            }
+            0
+        }
+    }
 }
 
-/// Split a tag-list cell. 上游用分号（`TagString`），本项目历史导出用
-/// 逗号；两种分隔符都接受，段内去除首尾空白并丢弃空段。
-/// 标签名本身含逗号时上游也会误切，本函数与上游行为一致，不做转义。
-fn split_tag_list(v: &str) -> Vec<String> {
-    v.split([';', ','])
+/// 解析日期列；原值非空但不属于上游四种格式时产生 warning。
+fn parse_date_checked(
+    s: &str,
+    col: &str,
+    row_no: usize,
+    warnings: &mut Vec<String>,
+) -> Option<String> {
+    let t = s.trim();
+    let parsed = parse_date(t);
+    if parsed.is_none() && !t.is_empty() {
+        warnings.push(format!("第 {} 行 {} 无法解析: {t}", row_no + 2, col));
+    }
+    parsed
+}
+
+/// 按指定分隔符切标签列表：段内去首尾空白、丢弃空段。
+///
+/// 上游代码 `parseTagString` → `parseSeparatedString(s, ";")` **只按分号切**，
+/// 所以 `HB.tags` / `HB.labels` 必须与之一致（标签名本身可含逗号）。
+/// 上游官方文档页仍写逗号，本项目历史导出列 `HB.label` 因此按逗号切，
+/// 作为历史文件方言兼容面保留。含分号的标签名上游同样会误切，此处不做转义。
+fn split_tag_list_by(v: &str, sep: char) -> Vec<String> {
+    v.split(sep)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(String::from)
@@ -258,61 +319,135 @@ fn parse_rows(bytes: &[u8]) -> AppResult<(Vec<ImportRow>, Vec<String>)> {
         .map(|s| s.trim().trim_start_matches('\u{FEFF}').trim().to_string())
         .collect::<Vec<_>>();
 
+    // 实际出现过的字段名：用于区分「列出现但为空」与「列缺失」，以及识别旧
+    // `HB.field.<名>#type` 伴随列（值必须恰为合法类型关键字且同名值列存在）。
+    let present_field_names: std::collections::HashSet<String> = headers
+        .iter()
+        .filter_map(|h| h.strip_prefix("HB.field.").map(|s| s.trim().to_string()))
+        .collect();
+    let present_typed_names: std::collections::HashSet<String> = headers
+        .iter()
+        .filter_map(|h| h.strip_prefix("HB.type.").map(|s| s.trim().to_string()))
+        .collect();
+    let mut unknown_cols: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
     let mut rows = Vec::new();
     let mut warnings = Vec::new();
     for (idx, record) in rdr.records().enumerate() {
         let record = record.map_err(|e| AppError::BadRequest(format!("第 {} 行解析失败: {e}", idx + 2)))?;
         let mut row = ImportRow::default();
-        let mut field_types: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut legacy_types: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut typed_types: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let mut quantity_raw = String::new();
+        let mut quantity_parse_failed = false;
         for (col, value) in headers.iter().zip(record.iter()) {
             let v = value.trim();
             match col.as_str() {
                 "HB.import_ref" => row.import_ref = restore_formula(v).chars().take(100).collect(),
                 "HB.name" => row.name = restore_formula(v),
                 "HB.description" => row.description = restore_formula(v),
-                "HB.quantity" => row.quantity = parse_f64(v),
-                "HB.min_quantity" => row.min_quantity = parse_f64(v),
-                "HB.asset_id" => row.asset_id = parse_asset_id(v),
+                "HB.quantity" => {
+                    quantity_raw = v.to_string();
+                    let (parsed, failed) = parse_f64_checked(v, "HB.quantity", idx, &mut warnings);
+                    row.quantity = parsed;
+                    quantity_parse_failed = failed;
+                }
+                "HB.min_quantity" => {
+                    row.min_quantity = parse_f64_checked(v, "HB.min_quantity", idx, &mut warnings).0;
+                }
+                "HB.asset_id" => row.asset_id = parse_asset_id_checked(v, idx, &mut warnings),
                 "HB.insured" => row.insured = parse_bool(v),
                 "HB.serial_number" => row.serial_number = restore_formula(v),
                 "HB.model_number" => row.model_number = restore_formula(v),
                 "HB.manufacturer" => row.manufacturer = restore_formula(v),
                 "HB.notes" => row.notes = restore_formula(v).chars().take(1000).collect(),
                 "HB.purchase_from" => row.purchase_from = restore_formula(v),
-                "HB.purchase_price" => row.purchase_price = parse_f64(v),
-                "HB.purchase_time" => row.purchase_date = parse_date(v),
+                "HB.purchase_price" => {
+                    row.purchase_price = parse_f64_checked(v, "HB.purchase_price", idx, &mut warnings).0;
+                }
+                // 上游 canonical 列名与其历史别名都接受（io_row.go:
+                // `csv:"HB.purchase_date|HB.purchase_time"`）。
+                "HB.purchase_date" | "HB.purchase_time" => {
+                    row.purchase_date = parse_date_checked(v, col, idx, &mut warnings);
+                }
                 "HB.lifetime_warranty" => row.lifetime_warranty = parse_bool(v),
-                "HB.warranty_expires" => row.warranty_expires = parse_date(v),
+                "HB.warranty_expires" => {
+                    row.warranty_expires = parse_date_checked(v, col, idx, &mut warnings);
+                }
                 "HB.warranty_details" => row.warranty_details = restore_formula(v),
                 "HB.sold_to" => row.sold_to = restore_formula(v),
-                "HB.sold_price" => row.sold_price = parse_f64(v),
-                "HB.sold_time" => row.sold_date = parse_date(v),
+                "HB.sold_price" => {
+                    row.sold_price = parse_f64_checked(v, "HB.sold_price", idx, &mut warnings).0;
+                }
+                "HB.sold_date" | "HB.sold_time" => {
+                    row.sold_date = parse_date_checked(v, col, idx, &mut warnings);
+                }
                 "HB.sold_notes" => row.sold_notes = restore_formula(v).chars().take(1000).collect(),
-                "HB.location" => row.location_path = restore_formula(v),
-                // 上游 #1192 读 `HB.tags|HB.labels`（分号分隔）；本项目历史
-                // 文件用 `HB.label`（逗号分隔）。三种列名、两种分隔符全兼容。
-                "HB.tags" | "HB.labels" | "HB.label" => {
-                    row.tags = split_tag_list(&restore_formula(v));
+                "HB.location" => {
+                    row.has_location = true;
+                    row.location_path = restore_formula(v);
+                }
+                // 上游代码 `HB.tags|HB.labels` 只按分号切；上游文档口径的
+                // 历史列 `HB.label` 按逗号切。含逗号的标签名不得被误切。
+                "HB.tags" | "HB.labels" => {
+                    row.has_tags = true;
+                    row.tags = split_tag_list_by(&restore_formula(v), ';');
+                }
+                "HB.label" => {
+                    row.has_tags = true;
+                    row.tags = split_tag_list_by(&restore_formula(v), ',');
+                }
+                "HB.archived" => row.archived = Some(parse_bool(v)),
+                "HB.parent_import_ref" => row.parent_import_ref = restore_formula(v),
+                // 上游导航元数据（实例内 URL），本项目无对应概念：明确忽略且不告警。
+                "HB.url" => {}
+                // 新安全命名空间的类型提示列；不以 HB.field 开头，不会污染上游。
+                _ if col.starts_with("HB.type.") => {
+                    let name = col.trim_start_matches("HB.type.").trim();
+                    if !name.is_empty() {
+                        row.has_fields = true;
+                        let kind = v.trim().to_ascii_lowercase();
+                        if matches!(kind.as_str(), "text" | "number" | "boolean" | "time") {
+                            typed_types.insert(name.to_string(), kind);
+                        }
+                    }
                 }
                 _ if col.starts_with("HB.field.") => {
                     let rest = col.trim_start_matches("HB.field.").trim();
-                    if let Some(name) = rest.strip_suffix("#type") {
-                        // Companion type column exported by `build_csv`.
-                        field_types.insert(name.trim().to_string(), v.to_ascii_lowercase());
-                    } else if !rest.is_empty() && !v.is_empty() {
+                    if rest.is_empty() {
+                        continue;
+                    }
+                    row.has_fields = true;
+                    let kind = v.trim().to_ascii_lowercase();
+                    if let Some(base) = rest.strip_suffix("#type") {
+                        let base = base.trim();
+                        // 旧伴随列只在「值恰为合法类型关键字」且「同名值列存在」
+                        // 时才当类型提示；否则按上游语义是名为 `X#type` 的字段值列。
+                        if matches!(kind.as_str(), "text" | "number" | "boolean" | "time")
+                            && (present_field_names.contains(base) || present_typed_names.contains(base))
+                        {
+                            legacy_types.insert(base.to_string(), kind);
+                            continue;
+                        }
+                    }
+                    if !v.is_empty() {
                         row.fields.push((rest.to_string(), "text".to_string(), restore_formula(v)));
                     }
                 }
-                _ => {}
+                // 未识别的列不再静默丢弃：收集后统一告警，让用户可自查。
+                _ => {
+                    unknown_cols.insert(col.clone());
+                }
             }
         }
-        // `#type` may appear after the value column, so apply hints in a
-        // second pass. Unknown types fall back to text.
+        // 类型提示列可能出现在值列之后，故第二遍应用；新命名空间 `HB.type.`
+        // 优先于旧 `#type` 伴随列。非法类型回落 text。
         for field in &mut row.fields {
-            if let Some(kind) = field_types.get(&field.0) {
-                if matches!(kind.as_str(), "text" | "number" | "boolean" | "time") {
-                    field.1 = kind.clone();
-                }
+            if let Some(kind) = typed_types
+                .get(&field.0)
+                .or_else(|| legacy_types.get(&field.0))
+            {
+                field.1 = kind.clone();
             }
         }
         if row.name.trim().is_empty() {
@@ -320,9 +455,19 @@ fn parse_rows(bytes: &[u8]) -> AppResult<(Vec<ImportRow>, Vec<String>)> {
             continue;
         }
         if row.quantity <= 0.0 {
+            // 保留既有的 `<=0 → 1.0` 掩盖逻辑，但显式告警（解析失败已单独告警）。
+            if !quantity_parse_failed && !quantity_raw.is_empty() {
+                warnings.push(format!(
+                    "第 {} 行 HB.quantity 为 {}（非正数），已按 1.0 处理",
+                    idx + 2, quantity_raw
+                ));
+            }
             row.quantity = 1.0;
         }
         rows.push(row);
+    }
+    for col in &unknown_cols {
+        warnings.push(format!("已忽略未知列: {col}"));
     }
     if !rows.is_empty() && rows.iter().all(|r| r.import_ref.is_empty()) {
         warnings.push("未检测到 HB.import_ref：重复导入会新建物品而不是更新".into());
@@ -391,26 +536,54 @@ pub async fn import(
     let config = router::config(depot).clone();
     let auth = require_user(req, &config)?;
     let bytes = read_upload(req, (config.max_upload_mb as usize) * 1024 * 1024).await?;
-    let (rows, warnings) = parse_rows(&bytes)?;
+    let (rows, mut warnings) = parse_rows(&bytes)?;
     let gid = auth.group_id.clone();
 
     let result = with_write(pool, move |conn| {
         let mut created = 0usize;
         let mut updated = 0usize;
         let mut errors = Vec::new();
+        let mut ids: Vec<Option<String>> = Vec::new();
         for (idx, row) in rows.iter().enumerate() {
             match csvio::upsert_row(conn, &gid, row) {
-                Ok((_, was_created)) => {
+                Ok((id, was_created)) => {
                     if was_created { created += 1 } else { updated += 1 }
+                    ids.push(Some(id));
                 }
-                Err(e) => errors.push(format!("第 {} 行 ({}): {}", idx + 2, row.name, e)),
+                Err(e) => {
+                    errors.push(format!("第 {} 行 ({}): {}", idx + 2, row.name, e));
+                    ids.push(None);
+                }
             }
         }
-        Ok::<_, crate::error::AppError>((created, updated, errors))
+        // 两阶段回填 `HB.parent_import_ref`：父物品可能在本批次稍后才创建，
+        // 因此必须等所有行 upsert 完再按 ref 解析并挂接。解析不到的引用
+        // 只记 warning，不回滚整批导入。
+        let mut link_warnings = Vec::new();
+        for (idx, (row, id)) in rows.iter().zip(ids.iter()).enumerate() {
+            let (row, id) = (row, id);
+            if row.parent_import_ref.is_empty() {
+                continue;
+            }
+            let Some(id) = id else { continue };
+            match crate::db::repo::entities::link_import_parent(conn, &gid, id, &row.parent_import_ref) {
+                Ok(true) => {}
+                Ok(false) => link_warnings.push(format!(
+                    "第 {} 行 HB.parent_import_ref={} 未找到对应物品，已忽略",
+                    idx + 2, row.parent_import_ref
+                )),
+                Err(e) => link_warnings.push(format!(
+                    "第 {} 行 HB.parent_import_ref={} 无法挂接: {e}",
+                    idx + 2, row.parent_import_ref
+                )),
+            }
+        }
+        Ok::<_, crate::error::AppError>((created, updated, errors, link_warnings))
     })
     .await?;
 
-    let (created, updated, errors) = result;
+    let (created, updated, errors, link_warnings) = result;
+    warnings.extend(link_warnings);
     Ok(Json(serde_json::json!({
         "created": created,
         "updated": updated,
@@ -546,6 +719,8 @@ mod tests {
             sold_notes: String::new(),
             location_name: String::new(),
             tags: Vec::new(),
+            archived: false,
+            parent_import_ref: String::new(),
             fields: Vec::new(),
         };
         let rows = vec![
@@ -581,10 +756,12 @@ mod tests {
         assert!(header.contains("HB.import_ref"));
         assert!(header.contains("HB.name"));
         assert!(header.contains("HB.location"));
-        // 现行口径写 HB.tags（分号分隔），不再写 HB.label。
+        // 上游代码口径：HB.tags 分号分隔、canonical 日期列名与归档列。
         assert!(header.contains("HB.tags"), "{header}");
         assert!(!header.contains("HB.label"), "{header}");
-        assert!(header.contains("HB.purchase_time"));
+        assert!(header.contains("HB.purchase_date"), "{header}");
+        assert!(header.contains("HB.sold_date"), "{header}");
+        assert!(header.contains("HB.archived"), "{header}");
     }
 
     #[test]
@@ -616,6 +793,8 @@ mod tests {
             sold_notes: String::new(),
             location_name: String::new(),
             tags: vec!["电子".into(), "办公".into()],
+            archived: false,
+            parent_import_ref: String::new(),
             fields: Vec::new(),
         };
         let bytes = build_csv(&[row]).unwrap();
@@ -650,5 +829,156 @@ mod tests {
         assert_eq!(rows[0].import_ref, "ref-9");
         assert_eq!(rows[0].name, "=1+1");
         assert_eq!(rows[0].description, "@SUM(A1:A9)");
+    }
+
+    // ---- 上游契约夹具（fixture）-----------------------------------------
+    // 以下两组测试把上游 HomeBox 真实导出的字节格式固化为验收标准。
+    // 判定口径以上游代码为准：io_row.go 的 csv tag、io_sheet.go 的
+    // primaryCSVTag/indexHeaders、value_parsers.go 的 parseSeparatedString(s, ";")、
+    // csv_formula.go 的 csvNeedsNeutralizing（TrimLeft("'")）。
+
+    /// 模拟上游导出的 CSV：canonical 列名 + 含逗号的标签名 + 名为 `X#type` 的字段。
+    const UPSTREAM_FIXTURE: &str = "HB.import_ref,HB.name,HB.purchase_date,HB.sold_date,HB.archived,HB.parent_import_ref,HB.location,HB.tags,HB.field.Serial Number,HB.field.X#type,HB.field.X#type#type\nup-1,上游件,2025-06-15,2024-01-02,true,ref-parent,Home / Office,\"笔记本, 备用; 家电\",SN123,真实字段值,text\n";
+
+    #[test]
+    fn upstream_contract_import_fixture() {
+        let (rows, warnings) = parse_rows(UPSTREAM_FIXTURE.as_bytes()).unwrap();
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.import_ref, "up-1");
+        assert_eq!(r.name, "上游件");
+        // canonical 日期列名必须被识别（上游导出写 purchase_date/sold_date）。
+        assert_eq!(r.purchase_date.as_deref(), Some("2025-06-15T00:00:00+00:00"), "{r:?}");
+        assert_eq!(r.sold_date.as_deref(), Some("2024-01-02T00:00:00+00:00"), "{r:?}");
+        // 上游只按分号切标签，标签名本身可含逗号。
+        assert_eq!(r.tags, vec!["笔记本, 备用", "家电"], "{r:?}");
+        assert_eq!(r.location_path, "Home / Office");
+        // 名为 `X#type` 的自定义字段不得被误吞成类型提示列。
+        let x = r.fields.iter().find(|f| f.0 == "X#type").expect("字段 X#type 必须存在");
+        assert_eq!(x.2, "真实字段值", "字段 X#type 的值不得丢失");
+        assert_eq!(r.fields.iter().find(|f| f.0 == "Serial Number").unwrap().2, "SN123");
+        // 夹具内所有列都是上游合法列，不应产生「未知列」告警。
+        assert!(warnings.iter().all(|w| !w.contains("已忽略未知列")), "{warnings:?}");
+    }
+
+    #[test]
+    fn upstream_contract_export_fixture() {
+        let bytes = build_csv(&[]).unwrap();
+        let body = String::from_utf8(bytes[UTF8_BOM.len()..].to_vec()).unwrap();
+        let header: Vec<&str> = body.lines().next().unwrap_or_default().split(',').collect();
+        for canonical in [
+            "HB.import_ref", "HB.name", "HB.purchase_date", "HB.sold_date",
+            "HB.archived", "HB.parent_import_ref", "HB.location", "HB.tags",
+        ] {
+            assert!(header.contains(&canonical), "导出缺少上游 canonical 列 {canonical}: {header:?}");
+        }
+        // 类型提示列不得使用会污染上游的 `HB.field.*#type` 命名空间。
+        assert!(!header.iter().any(|h| h.contains("#type")), "类型提示列不得再以 #type 命名: {header:?}");
+        assert!(!header.iter().any(|h| h.starts_with("HB.fieldtype")), "类型提示列不得与 HB.field 冲突: {header:?}");
+    }
+
+    #[test]
+    fn export_roundtrip_preserves_field_named_hash_type() {
+        // P1-4 回归：字段集合 {X, X#type} 往返后两个字段及其值都必须存在，
+        // 且导出表头不得出现重复列。
+        let mut row = ExportRow {
+            id: "e-hash".into(),
+            import_ref: "e-hash".into(),
+            name: "字段碰撞测试".into(),
+            description: String::new(),
+            quantity: 1.0,
+            min_quantity: 0.0,
+            asset_id: 0,
+            insured: false,
+            serial_number: String::new(),
+            model_number: String::new(),
+            manufacturer: String::new(),
+            notes: String::new(),
+            purchase_from: String::new(),
+            purchase_price: 0.0,
+            purchase_date: None,
+            lifetime_warranty: false,
+            warranty_expires: None,
+            warranty_details: String::new(),
+            sold_to: String::new(),
+            sold_price: 0.0,
+            sold_date: None,
+            sold_notes: String::new(),
+            location_name: String::new(),
+            tags: Vec::new(),
+            archived: false,
+            parent_import_ref: String::new(),
+            fields: Vec::new(),
+        };
+        row.fields.push(("X".into(), "text".into(), "另一个字段".into()));
+        row.fields.push(("X#type".into(), "text".into(), "真实字段值".into()));
+        let bytes = build_csv(&[row]).unwrap();
+        let body = String::from_utf8(bytes[UTF8_BOM.len()..].to_vec()).unwrap();
+        let header: Vec<&str> = body.lines().next().unwrap_or_default().split(',').collect();
+        let mut seen = std::collections::HashSet::new();
+        for h in &header {
+            assert!(seen.insert(*h), "导出表头不得重复: {h}");
+        }
+        assert!(header.contains(&"HB.type.X"), "类型提示列应使用 HB.type. 命名空间: {header:?}");
+        let (rows, _) = parse_rows(&bytes).unwrap();
+        assert_eq!(rows.len(), 1);
+        let fields = &rows[0].fields;
+        assert_eq!(fields.len(), 2, "往返后两个字段都必须存在: {fields:?}");
+        assert_eq!(fields.iter().find(|f| f.0 == "X").unwrap().2, "另一个字段");
+        assert_eq!(fields.iter().find(|f| f.0 == "X#type").unwrap().2, "真实字段值");
+    }
+
+    #[test]
+    fn upstream_contract_import_fixture_flags_and_metadata() {
+        let (rows, _) = parse_rows(UPSTREAM_FIXTURE.as_bytes()).unwrap();
+        let r = &rows[0];
+        // Option 区分「列缺失」与「值为 false」；本夹具显式给出 true。
+        assert_eq!(r.archived, Some(true), "{r:?}");
+        assert_eq!(r.parent_import_ref, "ref-parent", "{r:?}");
+        assert!(r.has_location && r.has_tags && r.has_fields, "{r:?}");
+    }
+
+    #[test]
+    fn escape_formula_matches_upstream_trim_leading_quotes() {
+        // P2-1 回归：上游 csvNeedsNeutralizing 先剥掉所有前导引号再判触发符。
+        assert_eq!(escape_formula("'=1+1"), "''=1+1");
+        assert_eq!(restore_formula("''=1+1"), "'=1+1");
+        for original in [
+            "=1+1", "'=1+1", "-20C", "'-20C", "@SUM(A1)", "'@SUM(A1)",
+            "+plus", "'+plus", "'普通文本", "普通文本", "a'b",
+        ] {
+            assert_eq!(restore_formula(&escape_formula(original)), original, "值 {original} 往返必须无损");
+        }
+    }
+
+    #[test]
+    fn unknown_columns_and_known_ignored_url() {
+        let csv = "HB.import_ref,HB.name,HB.url,HB.foo,HB.bar\nref-1,物品,/item/1,x,y\n";
+        let (rows, warnings) = parse_rows(csv.as_bytes()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(warnings.iter().any(|w| w == "已忽略未知列: HB.foo"), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w == "已忽略未知列: HB.bar"), "{warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains("HB.url")), "HB.url 是已知但忽略的列: {warnings:?}");
+    }
+
+    #[test]
+    fn parse_failures_produce_warnings() {
+        let csv = "HB.import_ref,HB.name,HB.quantity,HB.purchase_price,HB.purchase_time,HB.asset_id\nref-1,坏数据,3台,\"1,299.00\",not-a-date,xx\n";
+        let (rows, warnings) = parse_rows(csv.as_bytes()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].quantity, 1.0, "非正数/解析失败仍按 1.0 处理");
+        assert!(warnings.iter().any(|w| w.contains("HB.quantity") && w.contains("无法解析")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("HB.purchase_price") && w.contains("无法解析")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("HB.purchase_time") && w.contains("无法解析")), "{warnings:?}");
+        assert!(warnings.iter().any(|w| w.contains("HB.asset_id") && w.contains("无法解析")), "{warnings:?}");
+    }
+
+    #[test]
+    fn present_but_empty_tags_and_location_are_tracked() {
+        let csv = "HB.import_ref,HB.name,HB.location,HB.tags\nref-1,物品,,\n";
+        let (rows, warnings) = parse_rows(csv.as_bytes()).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert!(rows[0].has_location && rows[0].has_tags);
+        assert!(rows[0].tags.is_empty());
     }
 }

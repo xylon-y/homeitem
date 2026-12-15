@@ -494,8 +494,8 @@ where
 
 /// Partial update (mirrors upstream EntityPatch).
 ///
-/// `parentId` / `locationId` 使用 double_option 三层语义：
-/// 缺字段 = 未触碰，`null` = 清除引用，字符串 = 设置引用。
+/// `parentId` / `locationId` / `tagIds` 使用 double_option 三层语义：
+/// 缺字段 = 未触碰，`null` = 清除引用/标签，带值 = 设置引用/标签。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityPatch {
@@ -508,8 +508,8 @@ pub struct EntityPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantity: Option<f64>,
     /// 整体替换标签集合：缺字段 = 未触碰，`[]` / `null` = 清空全部标签。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tag_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "double_option")]
+    pub tag_ids: Option<Option<Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
 }
@@ -806,13 +806,19 @@ mod tests {
                 .unwrap();
         assert_eq!(v.parent_id, Some(Some("p1".into())));
         assert_eq!(v.location_id, Some(Some("l1".into())));
-        assert_eq!(v.tag_ids, Some(vec!["t1".to_string()]));
+        assert_eq!(v.tag_ids, Some(Some(vec!["t1".to_string()])));
     }
 
     #[test]
     fn patch_empty_tag_list_means_clear() {
         let v: EntityPatch = serde_json::from_str(r#"{"tagIds": []}"#).unwrap();
-        assert_eq!(v.tag_ids, Some(Vec::new()), "空数组 = 清空标签集合");
+        assert_eq!(v.tag_ids, Some(Some(Vec::new())), "空数组 = 清空标签集合");
+    }
+
+    #[test]
+    fn patch_null_tag_ids_means_clear() {
+        let v: EntityPatch = serde_json::from_str(r#"{"tagIds": null}"#).unwrap();
+        assert_eq!(v.tag_ids, Some(None), "显式 null = 清空标签集合（与 parentId 一致）");
     }
 
     #[test]
