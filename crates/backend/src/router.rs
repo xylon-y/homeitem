@@ -6,11 +6,11 @@ use salvo::prelude::*;
 
 use common::API_PREFIX;
 
-use crate::api::{attachments, csvio, entities, groups, maintenance, notifiers, system, taxonomy, users};
+use crate::api::{attachments, backup, csvio, entities, groups, maintenance, notifiers, system, taxonomy, users};
 use crate::auth::guard::api_not_found_handler;
 use crate::auth::middleware::AuthMiddleware;
 use crate::config::Config;
-use crate::db::Pool;
+use crate::db::{backup::BackupGate, Pool};
 
 /// Depot keys for shared state.
 pub mod state {
@@ -18,6 +18,8 @@ pub mod state {
     pub const POOL: &str = "homeitem.pool";
     /// Resolved configuration.
     pub const CONFIG: &str = "homeitem.config";
+    /// Backup/restore read-write gate.
+    pub const GATE: &str = "homeitem.backup_gate";
 }
 
 /// Inject `Pool` + `Config` into the depot for downstream handlers.
@@ -25,12 +27,13 @@ pub mod state {
 pub struct StateHoop {
     pool: Pool,
     config: Config,
+    gate: BackupGate,
 }
 
 impl StateHoop {
     /// Create the injector.
-    pub fn new(pool: Pool, config: Config) -> Self {
-        Self { pool, config }
+    pub fn new(pool: Pool, config: Config, gate: BackupGate) -> Self {
+        Self { pool, config, gate }
     }
 }
 
@@ -45,6 +48,7 @@ impl Handler for StateHoop {
     ) {
         depot.insert_typed(self.pool.clone());
         depot.insert_typed(self.config.clone());
+        depot.insert_typed(self.gate.clone());
     }
 }
 
@@ -62,6 +66,54 @@ pub fn pool(depot: &Depot) -> &Pool {
 /// Only when a handler runs outside the state hoop — a programming error.
 pub fn config(depot: &Depot) -> &Config {
     depot.get_typed::<Config>().expect("state hoop must run first")
+}
+
+/// Fetch the shared backup gate (set by `StateHoop`).
+pub fn gate(depot: &Depot) -> &BackupGate {
+    depot.get_typed::<BackupGate>().expect("state hoop must run first")
+}
+
+/// 所有 HTTP 写方法在导出/导入期间取读锁；备份端点自身取写锁，故跳过。
+///
+/// 使用 around 形式 `call_next(req, depot, res)`，让读锁覆盖整个下游
+/// handler；`/api/v1/backup/**` 由 handler 内部自行取写锁，避免自锁。
+#[derive(Clone)]
+pub struct WriteGateHoop;
+
+#[async_trait]
+impl Handler for WriteGateHoop {
+    async fn handle(
+        &self,
+        req: &mut salvo::Request,
+        depot: &mut Depot,
+        res: &mut salvo::Response,
+        ctrl: &mut FlowCtrl,
+    ) {
+        let is_write = matches!(
+            *req.method(),
+            Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+        );
+        let is_backup = req.uri().path().starts_with(&format!("{API_PREFIX}/backup/"));
+        if !is_write || is_backup {
+            ctrl.call_next(req, depot, res).await;
+            return;
+        }
+        // 先 clone Arc，避免读锁 guard 持有对 depot 的借用跨越 call_next。
+        let gate = gate(depot).clone();
+        match gate.0.try_read() {
+            Ok(_guard) => {
+                ctrl.call_next(req, depot, res).await;
+            }
+            Err(_) => {
+                res.status_code(StatusCode::CONFLICT);
+                res.render(Json(serde_json::json!({
+                    "error": "备份或恢复正在进行，请稍后重试",
+                    "code": "BACKUP_CONFLICT",
+                })));
+                ctrl.skip_rest();
+            }
+        };
+    }
 }
 
 /// Global security response headers. `script-src 'unsafe-inline'` and
@@ -143,12 +195,19 @@ pub fn build_cors(config: &Config) -> Cors {
 
 /// Assemble the full application router.
 pub fn router(pool: Pool, config: &Config) -> Router {
+    router_with_gate(pool, config, BackupGate::new())
+}
+
+/// Assemble the router with an injected gate, so HTTP-level tests can hold the
+/// write lock while probing conflict behavior.
+pub fn router_with_gate(pool: Pool, config: &Config, gate: BackupGate) -> Router {
     let auth_guard = AuthMiddleware::new(config.clone());
-    let state = StateHoop::new(pool.clone(), config.clone());
+    let state = StateHoop::new(pool.clone(), config.clone(), gate.clone());
 
     // -- public API (no token) ------------------------------------------
     let public_api = Router::with_path(API_PREFIX)
         .hoop(state.clone())
+        .hoop(WriteGateHoop)
         .push(Router::with_path("health").get(system::health))
         .push(Router::with_path("status").get(system::status))
         .push(Router::with_path("setup").post(users::setup))
@@ -164,7 +223,11 @@ pub fn router(pool: Pool, config: &Config) -> Router {
     let api = Router::with_path(API_PREFIX)
         .hoop(state.clone())
         .hoop(auth_guard)
+        .hoop(WriteGateHoop)
         .push(Router::with_path("user").get(users::me).put(users::update_me))
+        .push(Router::with_path("backup/export").get(backup::export))
+        .push(Router::with_path("backup/import/preview").post(backup::import_preview))
+        .push(Router::with_path("backup/import").post(backup::import))
         .push(Router::with_path("user/password").put(users::change_password))
         .push(Router::with_path("group").get(groups::get_group).put(groups::update_group))
         .push(Router::with_path("group/members").get(groups::members))
@@ -259,7 +322,7 @@ pub fn router(pool: Pool, config: &Config) -> Router {
 
     Router::new()
         .hoop(SecurityHeaders)
-        .hoop(StateHoop::new(pool, config.clone()))
+        .hoop(StateHoop::new(pool, config.clone(), gate))
         .push(public_api)
         .push(api)
         .push(api_not_found)

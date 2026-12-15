@@ -1,6 +1,7 @@
 //! CSV / TSV import & export routes (HomeBox-compatible `HB.*` columns).
 
 use salvo::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
+use salvo::http::ParseError;
 use salvo::writing::Json;
 use salvo::Response;
 
@@ -9,6 +10,9 @@ use crate::db::repo::csvio::{self, ExportRow, ImportRow};
 use crate::db::{with_read, with_write};
 use crate::error::{AppError, AppResult};
 use crate::router;
+
+/// multipart 边界、字段头等额外开销，避免 Salvo 默认 64 KiB 限制 CSV 导入。
+const MULTIPART_OVERHEAD: usize = 1024 * 1024;
 
 /// Standard export columns (order matters for the file layout).
 ///
@@ -479,9 +483,15 @@ fn parse_rows(bytes: &[u8]) -> AppResult<(Vec<ImportRow>, Vec<String>)> {
 async fn read_upload(req: &mut salvo::Request, max_bytes: usize) -> AppResult<Vec<u8>> {
     use std::io::Read;
     let form = req
-        .form_data()
+        .form_data_max_size(max_bytes.saturating_add(MULTIPART_OVERHEAD))
         .await
-        .map_err(|e| AppError::BadRequest(format!("multipart 解析失败: {e}")))?;
+        .map_err(|e| {
+            if matches!(e, ParseError::PayloadTooLarge) {
+                AppError::PayloadTooLarge("文件超过上限".into())
+            } else {
+                AppError::BadRequest(format!("multipart 解析失败: {e}"))
+            }
+        })?;
     let file = form
         .files
         .get("file")

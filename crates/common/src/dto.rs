@@ -751,6 +751,103 @@ fn default_attachment_type() -> String {
     "attachment".to_string()
 }
 
+// ---------------------------------------------------------------------------
+// backup / restore (shared by backend API and Leptos frontend)
+// ---------------------------------------------------------------------------
+
+/// Manifest embedded as the last entry of a `.tar.gz` backup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupManifest {
+    /// Must be exactly `homeitem-backup`.
+    pub format: String,
+    /// Archive layout version; `1` is the only supported value for now.
+    pub format_version: u32,
+    /// RFC3339 UTC creation timestamp.
+    pub created_at: String,
+    /// Version of the application that produced the backup.
+    pub app_version: String,
+    /// `PRAGMA user_version` of the snapshotted database.
+    pub schema_user_version: i64,
+    pub db: DbFileInfo,
+    pub attachments: AttachmentIndex,
+    pub counts: EntityCounts,
+}
+
+/// Checksum metadata for the snapshotted SQLite file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbFileInfo {
+    /// Fixed archive path: `db/homeitem.db`.
+    pub path: String,
+    pub size_bytes: u64,
+    /// Lowercase 64-digit SHA-256 hex digest.
+    pub sha256: String,
+}
+
+/// Attachment index stored in the manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentIndex {
+    pub count: usize,
+    pub total_bytes: u64,
+    pub entries: Vec<AttachmentChecksum>,
+}
+
+/// Per-attachment checksum; `path` is an archive-relative `attachments/...` path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentChecksum {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// Per-table row counts, read from the snapshot database (not the live one).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityCounts {
+    pub entities: i64,
+    pub locations: i64,
+    pub tags: i64,
+    pub entity_fields: i64,
+    pub attachments: i64,
+    pub maintenance: i64,
+    pub notifiers: i64,
+    pub users: i64,
+    pub groups: i64,
+    pub invitations: i64,
+}
+
+/// Read-only response for `POST /backup/import/preview`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPreviewOut {
+    pub format: String,
+    pub format_version: u32,
+    pub created_at: String,
+    pub app_version: String,
+    pub schema_user_version: i64,
+    pub size_bytes: u64,
+    pub counts: EntityCounts,
+    /// Hard gates (format/schema/checksums) all passed.
+    pub compatible: bool,
+    /// Non-fatal notices, e.g. a differing application version.
+    pub warnings: Vec<String>,
+    pub checksum_verified: bool,
+}
+
+/// Response for a successful `POST /backup/import`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreOut {
+    pub restored_at: String,
+    pub format_version: u32,
+    pub counts: EntityCounts,
+    pub tokens_revoked: bool,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,6 +877,33 @@ mod tests {
         .unwrap();
         assert!(s.contains("parentId"), "{s}");
         assert!(s.contains("itemId") || !s.contains("itemCount"), "{s}");
+    }
+
+    #[test]
+    fn backup_dto_wire_names_are_camel_case() {
+        let m = BackupManifest {
+            format: "homeitem-backup".into(),
+            format_version: 1,
+            created_at: "2026-12-15T08:30:00Z".into(),
+            app_version: "0.1.0".into(),
+            schema_user_version: 4,
+            db: DbFileInfo {
+                path: "db/homeitem.db".into(),
+                size_bytes: 42,
+                sha256: "a".repeat(64),
+            },
+            attachments: AttachmentIndex {
+                count: 0,
+                total_bytes: 0,
+                entries: Vec::new(),
+            },
+            counts: EntityCounts::default(),
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.contains("formatVersion"), "{s}");
+        assert!(s.contains("schemaUserVersion"), "{s}");
+        assert!(s.contains("sizeBytes"), "{s}");
+        assert!(s.contains("entityFields"), "{s}");
     }
 
     #[test]
