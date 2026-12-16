@@ -1,7 +1,7 @@
 # ---------- 阶段 1: 前端构建 (Trunk + wasm) ----------
 FROM rust:1.85-slim AS frontend-builder
 RUN rustup target add wasm32-unknown-unknown \
- && cargo install trunk --locked --version 0.22
+ && cargo install trunk --locked --version '^0.22'
 WORKDIR /build
 COPY crates/common /build/crates/common
 COPY crates/frontend /build/crates/frontend
