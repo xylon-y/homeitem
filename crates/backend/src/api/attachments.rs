@@ -1,5 +1,6 @@
 //! 附件上传（multipart）、下载与删除路由。
 
+use salvo::http::ParseError;
 use salvo::writing::Json;
 
 use common::dto::ItemAttachment;
@@ -11,6 +12,9 @@ use crate::db::repo::attachments as repo;
 use crate::db::{with_read, with_write};
 use crate::error::{AppError, AppResult};
 use crate::router;
+
+/// multipart 边界、字段头等额外开销，避免 Salvo 默认 64 KiB 限制真实照片。
+const MULTIPART_OVERHEAD: usize = 1024 * 1024;
 
 /// Extensions that can carry active browser content. Never accept them.
 const DANGEROUS_EXTS: &[&str] = &[
@@ -103,6 +107,8 @@ pub async fn upload(
     let pool = router::pool(depot).clone();
     let config = router::config(depot).clone();
     let auth = require_user(req, &config)?;
+    // 导出/导入写锁期间不得移动 uploads 目录；非阻塞冲突返回 409。
+    let _gate_guard = crate::db::backup::try_read(router::gate(depot))?;
     let entity_id = req.param::<String>("id").unwrap_or_default();
 
     // Verify entity ownership BEFORE touching the filesystem, so a foreign or
@@ -116,11 +122,20 @@ pub async fn upload(
         return Err(AppError::NotFound("物品不存在".into()));
     }
 
+    let max_bytes: usize = usize::try_from(
+        config.max_upload_mb.saturating_mul(1024).saturating_mul(1024),
+    )
+    .unwrap_or(usize::MAX);
     let form = req
-        .form_data()
+        .form_data_max_size(max_bytes.saturating_add(MULTIPART_OVERHEAD))
         .await
-        .map_err(|e| AppError::BadRequest(format!("multipart 解析失败: {e}")))?;
-    let max_bytes = (config.max_upload_mb as usize) * 1024 * 1024;
+        .map_err(|e| {
+            if matches!(e, ParseError::PayloadTooLarge) {
+                AppError::PayloadTooLarge(format!("文件超过 {} MB 上限", config.max_upload_mb))
+            } else {
+                AppError::BadRequest(format!("multipart 解析失败: {e}"))
+            }
+        })?;
 
     let file = form
         .files
@@ -223,6 +238,7 @@ pub async fn download(
     let pool = router::pool(depot).clone();
     let config = router::config(depot).clone();
     let auth = require_media(&config, req)?;
+    let _gate_guard = crate::db::backup::try_read(router::gate(depot))?;
     let entity_id = req.param::<String>("id").unwrap_or_default();
     let attachment_id = req.param::<String>("aid").unwrap_or_default();
 
@@ -292,6 +308,7 @@ pub async fn delete(
     let pool = router::pool(depot);
     let config = router::config(depot).clone();
     let auth = require_user(req, &config)?;
+    let _gate_guard = crate::db::backup::try_read(router::gate(depot))?;
     let entity_id = req.param::<String>("id").unwrap_or_default();
     let attachment_id = req.param::<String>("aid").unwrap_or_default();
 

@@ -9,9 +9,9 @@
 
 homeitem 用纯 Rust 重构 HomeBox 的核心使用路径：家庭物品、位置、标签、附件、购买/保修/保养记录、到期提醒、搜索筛选、统计与多租户账号体系。后端 Salvo + SQLite，前端 Leptos CSR(WASM) 由 Trunk 构建并嵌入后端单二进制。
 
-已实现：物品/位置 CRUD 与树、标签树、自定义字段（含 `time`）、附件、保养记录、多关键词搜索与筛选、CSV/TSV 导入导出、四类提醒与 SMTP 推送、统计、group 多租户与邀请注册。
+已实现：物品/位置 CRUD 与树、标签树、自定义字段（含 `time`）、附件、保养记录、多关键词搜索与筛选、CSV/TSV 导入导出、四类提醒与 SMTP 推送、统计、group 多租户与邀请注册、tar.gz 全量备份与空库恢复。
 
-明确未实现：API Key、物品/标签模板、标签打印、二维码/AR、密码重置、ZIP 全量备份、外部 URL 附件、搜索 Facet、Webhook 通知器、字段值精确过滤（`fields` 参数为契约预留）。
+明确未实现：API Key、物品/标签模板、标签打印、二维码/AR、密码重置、ZIP 格式备份（tar.gz 已覆盖同等需求，不引入 `zip` crate）、外部 URL 附件、搜索 Facet、Webhook 通知器、字段值精确过滤（`fields` 参数为契约预留）。
 
 ### 1.1 技术栈
 
@@ -19,7 +19,8 @@ homeitem 用纯 Rust 重构 HomeBox 的核心使用路径：家庭物品、位�
 |---|---|
 | 前端 | Leptos 0.8（CSR, `wasm32-unknown-unknown`）+ leptos_router + gloo-net，Trunk 0.22 构建 |
 | 后端 | Salvo 1.2（`serve-static`, `cors`），tokio 1（`full`） |
-| 数据库 | **rusqlite 0.42**（`bundled`）+ r2d2 0.8 + r2d2_sqlite 0.37；阻塞调用统一经 `tokio::spawn_blocking` |
+| 数据库 | **rusqlite 0.42**（`bundled` + `backup`）+ r2d2 0.8 + r2d2_sqlite 0.37；阻塞调用统一经 `tokio::spawn_blocking` |
+| 备份归档 | flate2 1.1（gzip）+ sha2 0.10（SHA-256）；USTAR header 自写，不引入 `zip`/`hex` crate |
 | 序列化 | serde / serde_json（camelCase 线协议） |
 | 密码 | argon2 0.6（Argon2id） |
 | 令牌 | jsonwebtoken 12（HS256；`user` / `attachments` 两种 scope） |
@@ -198,7 +199,17 @@ homeitem/
 - 缺列语义：`ImportRow` 的 `has_location` / `has_tags` / `has_fields` 与 `archived: Option<bool>` 区分「列缺失 = 保留 DB 原值」与「列出现但为空 = 整体替换/清空」。未识别列收集后统一告警，不再静默丢弃。
 - `HB.parent_import_ref` 在全表 upsert 后按 ref 两阶段回填 parent_id，带自引用/成环校验。导入导出不含附件。
 
-### 6.4 前端路由
+### 6.4 备份与恢复
+
+三个端点 `GET /api/v1/backup/export`、`POST /api/v1/backup/import/preview`、`POST /api/v1/backup/import` 均要求 owner。归档内路径白名单为 `manifest.json`、`db/homeitem.db`、`attachments/**`，解包前检查压缩大小（`HOMEITEM_MAX_BACKUP_MB`，默认 200MB），解包时限制解压字节 2×、条目数 10000 并逐项 SHA-256 对账。
+
+- **快照一致性**：导出用 `rusqlite::backup::Backup::run_to_completion` 取得 WAL 一致快照，而非复制 DB 文件；快照库与附件复制后再复算 SHA-256，不一致直接导出失败。
+- **并发闸门**：`db/backup.rs::BackupGate` 是 `Arc<RwLock<()>>`。导出/导入取写锁，附件上传/下载、普通 HTTP 写方法与备份预览取读锁；冲突返回 409 `BACKUP_CONFLICT`。这短暂阻塞写请求与备份预览（Q4/Q6 已批准），其余读请求不受影响。
+- **原子恢复**：不 rename DB 文件（r2d2 池 8 连接持有旧 inode）。`ATTACH` 快照库为 `restore`，`BEGIN IMMEDIATE` 后对 14 张表 `DELETE` + `INSERT..SELECT`，同事务 `UPDATE users SET token_version = token_version + 1`、`PRAGMA main.user_version`，最后 `COMMIT`。uploads 用 `rename`（同盘，3 次 50ms 退避）在事务提交前换入；任一步失败则事务自动回滚并从 hold 目录换回旧 uploads。
+- **令牌失效**：JWT secret 是文件、不入包；`token_version + 1` 是第二重保险。恢复成功后前端清 token 并跳 `/login`。
+- **目标限制**：仅允许恢复到无用户创建数据的库（保留 setup 播种的 1 owner + 2 默认 entity_type），非空返回 409 `BACKUP_TARGET_NOT_EMPTY`。不支持合并导入、覆盖非空库、后台任务与加密。
+
+### 6.5 前端路由
 
 `/login`、`/setup`、`/`（仪表盘）、`/items`（搜索 + 标签/类型/位置/照片/低库存/排序筛选）、`/items/new`、`/items/:id`、`/items/:id/edit`（含自定义字段编辑器）、`/locations`、`/tags`、`/reminders`、`/maintenance`、`/csv`、`/settings`。
 

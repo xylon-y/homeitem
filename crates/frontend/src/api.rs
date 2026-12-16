@@ -1,7 +1,8 @@
 //! REST 客户端：所有后端交互集中在这里。
 
 use common::dto::{
-    EntityCreate, EntityOut, EntityPatch, EntitySummary, EntityTypeCreate, EntityTypeOut,
+    BackupPreviewOut, BackupRestoreOut, EntityCreate, EntityOut, EntityPatch, EntitySummary,
+    EntityTypeCreate, EntityTypeOut,
     EntityTypeUpdate, GroupOut, InvitationOut, MaintenanceCreate,
     MaintenanceEntry, MaintenanceUpdate, MemberOut, NotifierCreate, NotifierOut, NotifierUpdate,
     Page, ReminderResponse, Statistics, TagCreate, TagOut, TagSummary, TagUpdate, TokenResponse,
@@ -506,4 +507,106 @@ pub async fn export_csv() -> Result<(), ApiError> {
     a.click();
     let _ = web_sys::Url::revoke_object_url(&url);
     Ok(())
+}
+
+// ---- 全量备份 / 恢复 ----
+
+/// 从 `Content-Disposition` 中取出服务端生成的文件名。
+fn download_filename(header: Option<String>, fallback: &str) -> String {
+    header
+        .and_then(|h| {
+            h.split("filename=")
+                .nth(1)
+                .map(|v| v.trim().trim_matches('"').to_string())
+        })
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+/// 触发浏览器下载完整备份（tar.gz，带认证头）。
+pub async fn export_backup() -> Result<(), ApiError> {
+    use wasm_bindgen::JsCast;
+    let t = token::get().unwrap_or_default();
+    let resp = gloo_net::http::Request::get(&url("/backup/export"))
+        .header("Authorization", &format!("Bearer {t}"))
+        .send()
+        .await
+        .map_err(|e| ApiError { code: "NETWORK".into(), message: format!("{e}") })?;
+    if resp.status() != 200 {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if status == 401 {
+            token::clear();
+            UNAUTHORIZED_FLAG.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        let value: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        return Err(ApiError {
+            code: value.get("code").and_then(|v| v.as_str()).unwrap_or("ERROR").into(),
+            message: value
+                .get("error")
+                .and_then(|v| v.as_str())
+                .unwrap_or("导出失败")
+                .into(),
+        });
+    }
+    let filename = download_filename(resp.headers().get("content-disposition"), "homeitem-backup.tar.gz");
+    let bytes = resp
+        .binary()
+        .await
+        .map_err(|e| ApiError { code: "ERROR".into(), message: format!("{e}") })?;
+    let array = js_sys::Uint8Array::from(bytes.as_slice());
+    let blob = web_sys::Blob::new_with_u8_array_sequence(&js_sys::Array::of1(&array))
+        .map_err(|e| ApiError { code: "ERROR".into(), message: format!("{:?}", e) })?;
+    let object_url = web_sys::Url::create_object_url_with_blob(&blob)
+        .map_err(|e| ApiError { code: "ERROR".into(), message: format!("{:?}", e) })?;
+    let window = web_sys::window().ok_or_else(|| ApiError { code: "ERROR".into(), message: "无窗口".into() })?;
+    let doc = window.document().ok_or_else(|| ApiError { code: "ERROR".into(), message: "无文档".into() })?;
+    let a = doc
+        .create_element("a")
+        .map_err(|e| ApiError { code: "ERROR".into(), message: format!("{:?}", e) })?
+        .dyn_into::<web_sys::HtmlAnchorElement>()
+        .map_err(|_| ApiError { code: "ERROR".into(), message: "元素转换失败".into() })?;
+    a.set_href(&object_url);
+    a.set_download(&filename);
+    a.click();
+    let _ = web_sys::Url::revoke_object_url(&object_url);
+    Ok(())
+}
+
+/// 上传备份包并只读预览（不改动任何服务端数据）。
+pub async fn preview_backup(filename: &str, bytes: Vec<u8>) -> Result<BackupPreviewOut, ApiError> {
+    post_file("/backup/import/preview", filename, bytes).await
+}
+
+/// 构造带 `confirm=RESTORE` 的 multipart body（仅恢复使用）。
+fn build_restore_multipart(filename: &str, file_bytes: Vec<u8>) -> (String, Vec<u8>) {
+    let boundary = format!("----homeitem{}", js_sys::Date::now() as i64);
+    let mut body = Vec::new();
+    let push = |s: &str, b: &mut Vec<u8>| b.extend_from_slice(s.as_bytes());
+    push(
+        &format!("--{boundary}\r\nContent-Disposition: form-data; name=\"confirm\"\r\n\r\nRESTORE\r\n"),
+        &mut body,
+    );
+    push(
+        &format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/gzip\r\n\r\n"),
+        &mut body,
+    );
+    body.extend_from_slice(&file_bytes);
+    push(&format!("\r\n--{boundary}--\r\n"), &mut body);
+    (boundary, body)
+}
+
+/// 执行整库恢复；调用方负责二次确认，服务端仍独立鉴权与校验。
+pub async fn import_backup(filename: &str, bytes: Vec<u8>) -> Result<BackupRestoreOut, ApiError> {
+    let (boundary, body) = build_restore_multipart(filename, bytes);
+    let t = token::get().unwrap_or_default();
+    let resp = Request::post(&url("/backup/import"))
+        .header("Authorization", &format!("Bearer {t}"))
+        .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .body(body)
+        .map_err(|e| ApiError { code: "BAD".into(), message: format!("{e}") })?
+        .send()
+        .await
+        .map_err(|e| ApiError { code: "NETWORK".into(), message: format!("{e}") })?;
+    parse(resp, false).await
 }
