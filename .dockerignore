@@ -7,5 +7,4 @@ data
 *.db-wal
 .env
 .git
-crates/frontend/dist
 crates/frontend/.trunk
