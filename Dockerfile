@@ -1,26 +1,18 @@
-# ---------- 阶段 1: 前端构建 (Trunk + wasm) ----------
-FROM rust:1.85-slim AS frontend-builder
-RUN rustup target add wasm32-unknown-unknown \
- && cargo install trunk --locked --version '^0.22'
-WORKDIR /build
-COPY crates/common /build/crates/common
-COPY crates/frontend /build/crates/frontend
-COPY crates/backend/Cargo.toml /build/crates/backend/
-COPY Cargo.toml Cargo.lock /build/
-RUN cd crates/frontend && trunk build --release
-
-# ---------- 阶段 2: 后端构建 (rust-embed 打包前端产物) ----------
-FROM rust:1.85-slim AS backend-builder
+# ---------- 阶段 1: 后端构建 (rust-embed 打包前端产物) ----------
+# 前端产物由本机 trunk build --release 预构建并随源码提供（dist/ 已放行于 .dockerignore），
+# 避免容器内 rust 版本与 trunk 0.22 的 rustc>=1.96 要求冲突。
+FROM rust:1.99-slim AS backend-builder
+# openssl-sys 需要 pkg-config + libssl-dev（rust slim 镜像默认不含）
+RUN apt-get update  && apt-get install -y --no-install-recommends pkg-config libssl-dev  && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
 COPY Cargo.toml Cargo.lock /build/
 COPY crates/common /build/crates/common
 COPY crates/backend /build/crates/backend
-COPY crates/frontend/Cargo.toml /build/crates/frontend/
-# 预置前端产物（rust-embed 编译期读取）
-COPY --from=frontend-builder /build/crates/frontend/dist /build/crates/frontend/dist
+COPY crates/frontend /build/crates/frontend/
+# 前端源码与 dist 产物已随上一步 COPY（rust-embed 编译期读取 dist）
 RUN cargo build --release -p backend
 
-# ---------- 阶段 3: 运行镜像 (debian-slim, 非 root) ----------
+# ---------- 阶段 2: 运行镜像 (debian-slim, 非 root) ----------
 FROM debian:bookworm-slim
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl \
