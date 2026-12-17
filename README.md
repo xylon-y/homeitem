@@ -86,7 +86,7 @@ API Key、物品/标签模板、标签打印、二维码/AR、密码重置、ZIP
 
 ## 开发
 
-依赖：Rust 1.85+（含 wasm32-unknown-unknown target）、[Trunk](https://trunkrs.dev)
+依赖：Rust 1.99+（salvo 1.2 / rusqlite 0.42 等依赖要求 rustc ≥1.95；含 wasm32-unknown-unknown target）、[Trunk](https://trunkrs.dev) 0.22+
 
 ```bash
 # 克隆后直接运行后端（dev 模式前端产物用占位页）
@@ -123,11 +123,17 @@ cargo test --workspace
 ## Docker 部署
 
 ```bash
+# 先在本地构建前端产物（Dockerfile 使用预构建 dist，不在容器内编译 wasm）
+cd crates/frontend && trunk build --release && cd ../..
 docker compose up -d --build
 # 访问 http://localhost:7745
 ```
 
-数据卷挂载 ./data（SQLite 数据库 + 上传文件）。在 docker-compose.yml 中配置 SMTP 环境变量即可启用邮件推送。
+前端产物由 `trunk build --release` 生成到 `crates/frontend/dist/`，随构建上下文 COPY 进镜像；这样做是为了避开容器内 trunk 与 rustc 版本的兼容问题（trunk 0.22 要求 rustc ≥1.96）。后端构建用 `rust:1.99-slim`，需要联网拉 crate 及 apt 安装 `pkg-config`/`libssl-dev`（openssl-sys 编译所需）。
+
+数据卷挂载 ./data（SQLite 数据库 + 上传文件），**宿主机需保证该目录对 uid 10001 可写**（`chown -R 10001:999 ./data`），否则容器无法创建数据库。在 docker-compose.yml 中配置 SMTP 环境变量即可启用邮件推送。
+
+> 部署实测（dbcheck / 2026-12-17）：`rust:1.99-slim` 首次拉取较慢；health 与 status 端点返回 200，4 个数据库迁移正常应用。
 
 ## 项目结构
 
@@ -136,7 +142,7 @@ crates/
   common/      # 前后端共享 DTO、查询参数、错误码（serde camelCase 线协议）
   backend/     # Salvo API 服务器：db(SQLite+迁移) / auth / api / 静态托管 / 后台提醒
   frontend/    # Leptos CSR：登录/初始化/仪表盘/物品/位置/提醒/设置
-Dockerfile     # 3 阶段：trunk 构建前端 → cargo 构建后端（嵌入前端）→ debian-slim 非 root
+Dockerfile     # 2 阶段：cargo 构建后端（嵌入预构建前端 dist）→ debian-slim 非 root
 docker-compose.yml
 ```
 
