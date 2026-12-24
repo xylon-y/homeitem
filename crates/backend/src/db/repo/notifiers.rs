@@ -229,13 +229,16 @@ pub fn reminders(conn: &Connection, group_id: &str, q: &RemindersQuery) -> AppRe
 
 
 
-    // warranty + custom reminder dates on entities
+    // Warranty + custom reminder dates on non-location entities only.
+    // Locations share the entities table but are containers, not stock.
     if kinds.contains("warranty") || kinds.contains("reminder") {
         let rows = query_all(
             conn,
-            "SELECT id, name, warranty_expires, reminder_date, reminder_note, archived
-               FROM entities WHERE group_id = ?1 AND archived = 0
-                AND (warranty_expires IS NOT NULL OR reminder_date IS NOT NULL)",
+            "SELECT e.id, e.name, e.warranty_expires, e.reminder_date, e.reminder_note, e.archived
+               FROM entities e
+               JOIN entity_types et ON et.id = e.entity_type_id AND et.is_location = 0
+              WHERE e.group_id = ?1 AND e.archived = 0
+                AND (e.warranty_expires IS NOT NULL OR e.reminder_date IS NOT NULL)",
             params![group_id],
             |r| {
                 Ok::<_, rusqlite::Error>((
@@ -289,6 +292,7 @@ pub fn reminders(conn: &Connection, group_id: &str, q: &RemindersQuery) -> AppRe
             "SELECT m.id, m.entity_id, m.name, m.scheduled_date, e.name
                FROM maintenance_entries m
                JOIN entities e ON e.id = m.entity_id
+               JOIN entity_types et ON et.id = e.entity_type_id AND et.is_location = 0
               WHERE e.group_id = ?1 AND e.archived = 0
                 AND m.scheduled_date IS NOT NULL{done_clause}"
         );
@@ -330,11 +334,14 @@ pub fn reminders(conn: &Connection, group_id: &str, q: &RemindersQuery) -> AppRe
     }
 
     // low stock
-    if kinds.contains("lowStock") {
+    if kinds.contains("lowstock") {
         let rows = query_all(
             conn,
-            "SELECT id, name, quantity, min_quantity FROM entities
-              WHERE group_id = ?1 AND archived = 0 AND min_quantity > 0 AND quantity <= min_quantity",
+            "SELECT e.id, e.name, e.quantity, e.min_quantity
+               FROM entities e
+               JOIN entity_types et ON et.id = e.entity_type_id AND et.is_location = 0
+              WHERE e.group_id = ?1 AND e.archived = 0
+                AND e.min_quantity > 0 AND e.quantity <= e.min_quantity",
             params![group_id],
             |r| {
                 Ok::<_, rusqlite::Error>((
@@ -373,14 +380,19 @@ pub fn reminders(conn: &Connection, group_id: &str, q: &RemindersQuery) -> AppRe
 // ---------------------------------------------------------------------------
 
 /// Headline statistics for a group.
+///
+/// `total_value` keeps its historic definition (unarchived non-location
+/// items) and does not exclude rows with `sold_date`; the DTO/dashboard label
+/// ("资产总值") does not define a sold-item exclusion, so that remains a
+/// product decision. `total_with_warranty` backs the "保修中" card and only
+/// counts unexpired warranties.
 pub fn statistics(conn: &Connection, group_id: &str) -> AppResult<Statistics> {
     let row = query_optional(
         conn,
         "SELECT
            COALESCE(SUM(CASE WHEN et.is_location = 0 AND e.archived = 0 THEN 1 ELSE 0 END), 0),
            COALESCE(SUM(CASE WHEN et.is_location = 0 AND e.archived = 0 THEN e.quantity * e.purchase_price ELSE 0 END), 0),
-           COALESCE(SUM(CASE WHEN et.is_location = 1 THEN 1 ELSE 0 END), 0),
-           COALESCE(SUM(CASE WHEN et.is_location = 0 AND e.warranty_expires IS NOT NULL AND e.archived = 0 THEN 1 ELSE 0 END), 0),
+           COALESCE(SUM(CASE WHEN et.is_location = 1 AND e.archived = 0 THEN 1 ELSE 0 END), 0),
            COALESCE(SUM(CASE WHEN e.archived = 1 THEN 1 ELSE 0 END), 0),
            COALESCE(SUM(CASE WHEN et.is_location = 0 AND e.archived = 0 AND e.min_quantity > 0 AND e.quantity <= e.min_quantity THEN 1 ELSE 0 END), 0)
          FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
@@ -393,11 +405,27 @@ pub fn statistics(conn: &Connection, group_id: &str) -> AppResult<Statistics> {
                 r.get::<_, i64>(2)?,
                 r.get::<_, i64>(3)?,
                 r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
             ))
         },
     )?
-    .unwrap_or((0, 0.0, 0, 0, 0, 0));
+    .unwrap_or((0, 0.0, 0, 0, 0));
+
+    // Stored timestamps mix `Z` and RFC3339 offsets, so compare parsed dates
+    // in Rust rather than relying on SQLite text ordering.
+    let today = chrono::Utc::now();
+    let warranty_dates = query_all(
+        conn,
+        "SELECT e.warranty_expires FROM entities e
+           JOIN entity_types et ON et.id = e.entity_type_id AND et.is_location = 0
+          WHERE e.group_id = ?1 AND e.archived = 0 AND e.warranty_expires IS NOT NULL",
+        params![group_id],
+        |r| r.get::<_, Option<String>>(0),
+    )?;
+    let total_with_warranty = warranty_dates
+        .into_iter()
+        .flatten()
+        .filter(|raw| ts_opt(Some(raw)).is_some_and(|dt| dt >= today))
+        .count() as i64;
 
     let tags: i64 = conn.query_row(
         "SELECT COUNT(*) FROM tags WHERE group_id = ?1",
@@ -416,9 +444,9 @@ pub fn statistics(conn: &Connection, group_id: &str) -> AppResult<Statistics> {
         total_locations: row.2,
         total_tags: tags,
         total_users: users,
-        total_with_warranty: row.3,
-        total_archived: row.4,
-        total_low_stock: row.5,
+        total_with_warranty,
+        total_archived: row.3,
+        total_low_stock: row.4,
     })
 }
 
@@ -433,7 +461,8 @@ pub fn stats_by_location(conn: &Connection, group_id: &str) -> AppResult<Vec<Tot
         conn,
         "SELECT l.id, l.name FROM entities l
            JOIN entity_types lt ON lt.id = l.entity_type_id AND lt.is_location = 1
-          WHERE l.group_id = ?1",
+          WHERE l.group_id = ?1 AND l.archived = 0
+          ORDER BY l.name COLLATE NOCASE, l.id",
         params![group_id],
         |r| Ok::<_, rusqlite::Error>((text(r, 0)?, text(r, 1)?)),
     )?;
@@ -448,11 +477,21 @@ pub fn stats_by_location(conn: &Connection, group_id: &str) -> AppResult<Vec<Tot
     let ids: Vec<String> = items.iter().map(|(id, _, _)| id.clone()).collect();
     let resolved = super::entities::resolve_effective_locations(conn, group_id, &ids)?;
     let mut totals: HashMap<String, (f64, i64)> = HashMap::new();
+    // Items that cannot be resolved to any location share one trailing bucket.
+    // Items resolving to an archived location are not listed (the archived
+    // location itself is excluded), and are not mislabelled as unassigned.
+    let mut unassigned: (f64, i64) = (0.0, 0);
     for (id, qty, price) in &items {
-        if let Some((loc_id, _)) = resolved.get(id) {
-            let entry = totals.entry(loc_id.clone()).or_insert((0.0, 0));
-            entry.0 += qty * price;
-            entry.1 += 1;
+        match resolved.get(id) {
+            Some((loc_id, _)) => {
+                let entry = totals.entry(loc_id.clone()).or_insert((0.0, 0));
+                entry.0 += qty * price;
+                entry.1 += 1;
+            }
+            _ => {
+                unassigned.0 += qty * price;
+                unassigned.1 += 1;
+            }
         }
     }
     let mut out: Vec<TotalsByOrganizer> = locations
@@ -463,6 +502,14 @@ pub fn stats_by_location(conn: &Connection, group_id: &str) -> AppResult<Vec<Tot
         })
         .collect();
     out.sort_by(|a, b| b.total.partial_cmp(&a.total).unwrap_or(std::cmp::Ordering::Equal));
+    if unassigned.1 > 0 {
+        out.push(TotalsByOrganizer {
+            id: String::new(),
+            name: "未分配".into(),
+            total: unassigned.0,
+            count: unassigned.1,
+        });
+    }
     Ok(out)
 }
 
@@ -596,6 +643,187 @@ mod tests {
         let resp = reminders(&conn, "g1", &q).unwrap();
         assert!(resp.items.iter().all(|i| i.kind == ReminderKind::LowStock));
         assert_eq!(resp.counts.total, 1);
+    }
+
+    fn type_id(conn: &Connection, is_location: i64) -> String {
+        conn.query_row(
+            "SELECT id FROM entity_types WHERE group_id = 'g1' AND is_location = ?1 LIMIT 1",
+            params![is_location],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_entity(
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        entity_type_id: &str,
+        location_id: Option<&str>,
+        parent_id: Option<&str>,
+        quantity: f64,
+        min_quantity: f64,
+        purchase_price: f64,
+        warranty_expires: Option<&str>,
+        archived: i64,
+    ) {
+        conn.execute(
+            "INSERT INTO entities (id, group_id, name, entity_type_id, location_id, parent_id, quantity,
+                                   min_quantity, purchase_price, warranty_expires, archived, created_at, updated_at)
+             VALUES (?1, 'g1', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            params![id, name, entity_type_id, location_id, parent_id, quantity, min_quantity, purchase_price, warranty_expires, archived],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn reminder_kind_filter_accepts_any_case() {
+        let conn = setup();
+        for raw in ["lowStock", "lowstock", "LOWSTOCK", " LowStock "] {
+            let q = RemindersQuery { kinds: Some(raw.into()), ..Default::default() };
+            let resp = reminders(&conn, "g1", &q).unwrap();
+            assert!(resp.items.iter().all(|i| i.kind == ReminderKind::LowStock), "raw={raw}");
+            assert_eq!(resp.counts.total, 1, "raw={raw}");
+        }
+    }
+
+    #[test]
+    fn default_notifier_kinds_match_lowstock_including_legacy_rows() {
+        let conn = setup();
+        // Empty kinds on create means "all four", stored in canonical lowercase.
+        let id = create_notifier(
+            &conn,
+            "g1",
+            &NotifierCreate {
+                name: "默认".into(),
+                kind: NotifierKind::Email,
+                target: "default@example.com".into(),
+                is_active: true,
+                kinds: vec![],
+            },
+        )
+        .unwrap();
+        let stored: String = conn
+            .query_row("SELECT kinds FROM notifiers WHERE id = ?1", params![id], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored, "warranty,reminder,maintenance,lowstock");
+        let active = active_for_kind(&conn, "g1", ReminderKind::LowStock).unwrap();
+        assert_eq!(active.len(), 1);
+        assert!(active[0].kinds.contains(&ReminderKind::LowStock));
+
+        // Historic row written by an old build with camelCase lowStock.
+        conn.execute(
+            "INSERT INTO notifiers (id, group_id, name, kind, target, is_active, kinds, created_at, updated_at)
+             VALUES ('legacy', 'g1', '旧版', 'email', 'legacy@example.com', 1, 'lowStock', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+        let active = active_for_kind(&conn, "g1", ReminderKind::LowStock).unwrap();
+        assert_eq!(active.len(), 2, "legacy camelCase subscription must still match");
+        let legacy = active.iter().find(|n| n.id == "legacy").unwrap();
+        assert_eq!(legacy.kinds, vec![ReminderKind::LowStock]);
+    }
+
+    #[test]
+    fn locations_are_excluded_from_every_reminder_kind() {
+        let conn = setup();
+        let loc_type = type_id(&conn, 1);
+        let soon = (chrono::Utc::now() + chrono::Duration::days(2))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let due = (chrono::Utc::now() + chrono::Duration::days(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        conn.execute(
+            "INSERT INTO entities (id, group_id, name, entity_type_id, quantity, min_quantity, warranty_expires,
+                                   reminder_date, created_at, updated_at)
+             VALUES ('loc_bad', 'g1', '异常位置', ?1, 0, 5, ?2, ?2, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            params![loc_type, soon],
+        )
+        .unwrap();
+        // Maintenance entries attached to a location are not actionable item reminders.
+        conn.execute(
+            "INSERT INTO maintenance_entries (id, entity_id, name, scheduled_date, created_at, updated_at)
+             VALUES ('m_loc', 'loc_bad', '位置保养', ?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            params![due],
+        )
+        .unwrap();
+        let resp = reminders(&conn, "g1", &RemindersQuery::default()).unwrap();
+        assert!(resp.items.iter().all(|i| i.entity_id != "loc_bad"), "location leaked: {:?}", resp.items);
+        // Only the seeded non-location item remains (low stock + warranty).
+        assert!(resp.items.iter().all(|i| i.entity_id == "it1"));
+        assert_eq!(resp.items.iter().filter(|i| i.kind == ReminderKind::Maintenance).count(), 0);
+        // Archived non-location items stay excluded as before.
+        conn.execute("UPDATE entities SET archived = 1 WHERE id = 'it1'", []).unwrap();
+        let resp = reminders(&conn, "g1", &RemindersQuery::default()).unwrap();
+        assert!(resp.items.iter().all(|i| i.entity_id != "it1"));
+    }
+
+    #[test]
+    fn statistics_exclude_archived_locations_and_expired_warranties() {
+        let conn = setup();
+        let loc_type = type_id(&conn, 1);
+        let item_type = type_id(&conn, 0);
+        let past = (chrono::Utc::now() - chrono::Duration::days(1))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let future = (chrono::Utc::now() + chrono::Duration::days(30))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        // Archived location must not count towards total_locations.
+        insert_entity(&conn, "loc_arch", "旧仓库", &loc_type, None, None, 1.0, 0.0, 0.0, None, 1);
+        // Location with low stock fields looks like low stock numerically but is a container.
+        insert_entity(&conn, "loc_full", "满位置", &loc_type, None, None, 0.0, 0.0, 5.0, Some(&future), 0);
+        // Active item whose warranty already expired: not "保修中".
+        insert_entity(&conn, "it_expired", "过保", &item_type, None, None, 1.0, 0.0, 0.0, Some(&past), 0);
+        // Active item with a future warranty.
+        insert_entity(&conn, "it_ok", "在保", &item_type, None, None, 1.0, 0.0, 0.0, Some(&future), 0);
+        let s = statistics(&conn, "g1").unwrap();
+        assert_eq!(s.total_items, 3, "it1 + it_expired + it_ok only");
+        assert_eq!(s.total_locations, 2, "loc1 + loc_full; archived loc_arch excluded");
+        assert_eq!(s.total_archived, 1);
+        assert_eq!(s.total_with_warranty, 2, "it1 (soon) + it_ok; expired and locations excluded");
+        assert_eq!(s.total_low_stock, 1, "only it1; loc_full must not be treated as low stock");
+    }
+
+    #[test]
+    fn stats_by_location_excludes_archived_and_reports_unassigned_bucket() {
+        let conn = setup();
+        let loc_type = type_id(&conn, 1);
+        let item_type = type_id(&conn, 0);
+        // loc1 厨房 already exists, value 0. Add a second active location and an archived one.
+        insert_entity(&conn, "loc2", "客厅", &loc_type, None, None, 1.0, 0.0, 0.0, None, 0);
+        insert_entity(&conn, "loc_arch", "旧仓库", &loc_type, None, None, 1.0, 0.0, 0.0, None, 1);
+        // Assigned item under 厨房: value 2 * 10 = 20.
+        insert_entity(&conn, "it2", "音箱", &item_type, Some("loc1"), Some("loc1"), 2.0, 0.0, 10.0, None, 0);
+        // it1 (滤芯) has no location/parent -> unassigned bucket with value 0 and count 1.
+        // Archived item must never appear in any bucket, including unassigned.
+        insert_entity(&conn, "it_arch", "旧物", &item_type, None, None, 3.0, 0.0, 99.0, None, 1);
+        let stats = stats_by_location(&conn, "g1").unwrap();
+        let ids: Vec<&str> = stats.iter().map(|s| s.id.as_str()).collect();
+        assert_eq!(ids, vec!["loc1", "loc2", ""]);
+        assert_eq!(stats[0].name, "厨房");
+        assert_eq!(stats[0].total, 20.0);
+        assert_eq!(stats[0].count, 1);
+        assert_eq!(stats[1].name, "客厅");
+        assert_eq!(stats[1].count, 0);
+        let unassigned = stats.iter().find(|s| s.id.is_empty()).unwrap();
+        assert_eq!(unassigned.name, "未分配");
+        assert_eq!(unassigned.count, 1);
+        assert_eq!(unassigned.total, 0.0);
+        assert!(stats.iter().all(|s| s.id != "loc_arch"), "archived location leaked");
+    }
+
+    #[test]
+    fn stats_by_location_omits_unassigned_bucket_when_empty() {
+        let conn = setup();
+        conn.execute("UPDATE entities SET location_id = 'loc1' WHERE id = 'it1'", []).unwrap();
+        let stats = stats_by_location(&conn, "g1").unwrap();
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].id, "loc1");
+        assert_eq!(stats[0].count, 1);
+        assert!(stats.iter().all(|s| !s.id.is_empty()));
     }
 
     #[test]

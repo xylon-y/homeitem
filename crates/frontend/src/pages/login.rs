@@ -36,33 +36,43 @@ pub fn LoginPage() -> impl IntoView {
     };
 
     view! {
-        <div class="auth-card">
-            <h1>"登录 homeitem"</h1>
-            <form on:submit=on_submit>
-                <label>
-                    "用户名或邮箱"
-                    <input type="text" bind:value=username placeholder="用户名或邮箱" required />
-                </label>
-                <label>
-                    "密码"
-                    <input type="password" bind:value=password required />
-                </label>
-                <label class="check">
-                    <input type="checkbox" bind:checked=stay />
-                    "保持登录 30 天"
-                </label>
-                <Show when={move || !error.get().is_empty()}>
-                    <p class="error">{error}</p>
-                </Show>
-                <button type="submit" disabled={move || busy.get()}>
-                    {move || if busy.get() { "登录中…" } else { "登录" }}
-                </button>
-            </form>
-            <p class="muted">
-                <a href="/register">"使用邀请码注册"</a>
-                " · "
-                <a href="/setup">"首次初始化"</a>
-            </p>
+        <div class="auth-wrap">
+            <a class="auth-brand" href="/">
+                <span class="brand-mark" aria-hidden="true">"h"</span>
+                <span class="auth-brand-name">"homeitem"</span>
+            </a>
+            <div class="auth-card">
+                <h1 class="auth-title">"欢迎回来"</h1>
+                <p class="auth-subtitle">"登录 homeitem，继续管理你的物品与资产。"</p>
+                <form class="form" on:submit=on_submit>
+                    <label class="field">
+                        <span class="field-label">"用户名或邮箱"</span>
+                        <input type="text" bind:value=username placeholder="用户名或邮箱" autocomplete="username" required />
+                    </label>
+                    <label class="field">
+                        <span class="field-label">"密码"</span>
+                        <input type="password" bind:value=password placeholder="输入密码" autocomplete="current-password" required />
+                    </label>
+                    <label class="checkbox-row">
+                        <input type="checkbox" bind:checked=stay />
+                        <span>"保持登录 30 天"</span>
+                    </label>
+                    <Show when={move || !error.get().is_empty()}>
+                        <div class="notice notice-error" role="alert"><span>{error}</span></div>
+                    </Show>
+                    <div class="form-actions">
+                        <button type="submit" class="btn btn-primary" disabled={move || busy.get()}>
+                            {move || if busy.get() { "登录中…" } else { "登录" }}
+                        </button>
+                    </div>
+                </form>
+                <div class="auth-footer">
+                    <a href="/register">"使用邀请码注册"</a>
+                    <span class="crumb-sep">" · "</span>
+                    <a href="/setup">"首次初始化"</a>
+                </div>
+            </div>
+            <p class="auth-hint" style="text-align:center; margin-top:14px">"本地优先的物品管理系统"</p>
         </div>
     }
 }
@@ -80,13 +90,17 @@ pub fn RegisterPage() -> impl IntoView {
 
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
+        if invite_token.get_untracked().trim().is_empty() {
+            error.set("请填写邀请令牌".to_string());
+            return;
+        }
         busy.set(true);
         error.set(String::new());
         let (n, e, p, t) = (
-            name.get(),
-            email.get(),
-            password.get(),
-            invite_token.get(),
+            name.get_untracked(),
+            email.get_untracked(),
+            password.get_untracked(),
+            invite_token.get_untracked(),
         );
         spawn_local(async move {
             match api::register(&n, &e, &p, &t).await {
@@ -104,36 +118,45 @@ pub fn RegisterPage() -> impl IntoView {
     };
 
     view! {
-        <div class="auth-card">
-            <h1>"注册 homeitem"</h1>
-            <p class="muted">"需要组所有者提供的邀请令牌。"</p>
-            <form on:submit=on_submit>
-                <label>
-                    "姓名"
-                    <input type="text" bind:value=name required />
-                </label>
-                <label>
-                    "邮箱"
-                    <input type="email" bind:value=email required />
-                </label>
-                <label>
-                    "密码"
-                    <input type="password" bind:value=password required minlength="8" />
-                </label>
-                <label>
-                    "邀请令牌"
-                    <input type="text" bind:value=invite_token required />
-                </label>
-                <Show when={move || !error.get().is_empty()}>
-                    <p class="error">{error}</p>
-                </Show>
-                <button type="submit" disabled={move || busy.get()}>
-                    {move || if busy.get() { "注册中…" } else { "注册" }}
-                </button>
-            </form>
-            <p class="muted">
-                <a href="/">"返回登录"</a>
-            </p>
+        <div class="auth-wrap">
+            <a class="auth-brand" href="/">
+                <span class="brand-mark" aria-hidden="true">"h"</span>
+                <span class="auth-brand-name">"homeitem"</span>
+            </a>
+            <div class="auth-card">
+                <h1 class="auth-title">"注册 homeitem"</h1>
+                <p class="auth-subtitle">"需要组所有者提供的邀请令牌。"</p>
+                <form class="form" on:submit=on_submit>
+                    <label class="field">
+                        <span class="field-label">"姓名"</span>
+                        <input type="text" bind:value=name autocomplete="name" required />
+                    </label>
+                    <label class="field">
+                        <span class="field-label">"邮箱"</span>
+                        <input type="email" bind:value=email autocomplete="email" required />
+                    </label>
+                    <label class="field">
+                        <span class="field-label">"密码"</span>
+                        <input type="password" bind:value=password autocomplete="new-password" required minlength="8" />
+                        <span class="field-hint">"至少 8 位字符"</span>
+                    </label>
+                    <label class="field">
+                        <span class="field-label">"邀请令牌"</span>
+                        <input type="text" class="mono" bind:value=invite_token required />
+                    </label>
+                    <Show when={move || !error.get().is_empty()}>
+                        <div class="notice notice-error" role="alert"><span>{error}</span></div>
+                    </Show>
+                    <div class="form-actions">
+                        <button type="submit" class="btn btn-primary" disabled={move || busy.get()}>
+                            {move || if busy.get() { "注册中…" } else { "注册" }}
+                        </button>
+                    </div>
+                </form>
+                <div class="auth-footer">
+                    <a href="/">"返回登录"</a>
+                </div>
+            </div>
         </div>
     }
 }

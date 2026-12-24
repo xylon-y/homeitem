@@ -33,18 +33,23 @@ fn render_tag(tag: &common::dto::TagOut, level: usize) -> AnyView {
 
     view! {
         <div class="tag-row" style=indent>
-            <span class="tag-dot" style=color></span>
-            <strong>{name}</strong>
-            <span class="muted">{format!(" — {}", description)}</span>
-            <span class="muted">{format!(" [图标: {}]", icon)}</span>
-            <span class="muted">{format!("（{count} 件物品）")}</span>
-            <button type="button" on:click=move |_| cb.edit.run(summary.clone())>"编辑"</button>
-            <button type="button" on:click=move |_| {
-                let msg = format!("确定删除标签「{name_for_confirm}」？");
-                if web_sys::window().unwrap().confirm_with_message(&msg).unwrap_or(false) {
-                    cb.delete.run(id.clone());
-                }
-            }>"删除"</button>
+            <span class="tag-dot" style=color aria-hidden="true"></span>
+            <div class="tag-row-main">
+                <span class="tag-row-name">{name}</span>
+                {(!description.is_empty()).then(|| view! { <span class="tag-row-desc">{description}</span> })}
+                {(!icon.is_empty()).then(|| view! { <span class="badge badge-muted">{format!("图标 {}", icon)}</span> })}
+            </div>
+            <span class="tree-count">{format!("{} 件物品", count)}</span>
+            <div class="node-actions">
+                <button type="button" class="btn btn-secondary btn-sm" on:click=move |_| cb.edit.run(summary.clone())>"编辑"</button>
+                <button type="button" class="btn btn-danger-ghost btn-sm" on:click=move |_| {
+                    let msg = format!("确定删除标签「{}」？", name_for_confirm);
+                    let confirmed = web_sys::window().and_then(|w| w.confirm_with_message(&msg).ok()).unwrap_or(false);
+                    if confirmed {
+                        cb.delete.run(id.clone());
+                    }
+                }>"删除"</button>
+            </div>
         </div>
         {children.iter().map(|child| render_tag(child, level + 1)).collect_view()}
     }
@@ -64,6 +69,8 @@ pub fn TagsPage() -> impl IntoView {
     let parent_id = RwSignal::new(String::new());
     let editing_id = RwSignal::new(Option::<String>::None);
     let error = RwSignal::new(String::new());
+    let notice = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
 
     let reset: Callback<(), ()> = Callback::new(move |_| {
         name.set(String::new());
@@ -87,12 +94,16 @@ pub fn TagsPage() -> impl IntoView {
         parent_id.set(tag.parent_id.unwrap_or_default());
         editing_id.set(Some(tag.id));
         error.set(String::new());
+        notice.set(String::new());
     });
 
     let delete_tag = Callback::new(move |id: String| {
+        error.set(String::new());
+        notice.set(String::new());
         spawn_local(async move {
             match api::delete_tag(&id).await {
                 Ok(()) => {
+                    notice.set("标签已删除".to_string());
                     tree_resource.refetch();
                     flat_resource.refetch();
                 }
@@ -107,18 +118,23 @@ pub fn TagsPage() -> impl IntoView {
 
     let submit = move |ev: ev::SubmitEvent| {
         ev.prevent_default();
-        let n = name.get().trim().to_string();
+        if busy.get_untracked() {
+            return;
+        }
+        let n = name.get_untracked().trim().to_string();
         if n.is_empty() {
             error.set("名称不能为空".to_string());
             return;
         }
-        let d = description.get();
-        let c = color.get();
-        let i = icon.get();
-        let p = parent_id.get();
+        let d = description.get_untracked();
+        let c = color.get_untracked();
+        let i = icon.get_untracked();
+        let p = parent_id.get_untracked();
         let parent = if p.is_empty() { None } else { Some(p) };
-        let id = editing_id.get();
+        let id = editing_id.get_untracked();
         error.set(String::new());
+        notice.set(String::new());
+        busy.set(true);
 
         spawn_local(async move {
             let result = match id {
@@ -144,9 +160,11 @@ pub fn TagsPage() -> impl IntoView {
                 .await
                 .map(|_| ()),
             };
+            busy.set(false);
             match result {
                 Ok(()) => {
                     reset.run(());
+                    notice.set("标签已保存".to_string());
                     tree_resource.refetch();
                     flat_resource.refetch();
                 }
@@ -157,59 +175,83 @@ pub fn TagsPage() -> impl IntoView {
 
     view! {
         <div class="page">
-            <h1>"标签管理"</h1>
+            <div class="page-header">
+                <div class="page-heading">
+                    <h1 class="page-title">"标签管理"</h1>
+                    <p class="page-subtitle">"用标签跨位置整理物品，支持父子层级。"</p>
+                </div>
+                <div class="page-actions">
+                    <a class="btn btn-secondary" href="/types">"类型管理"</a>
+                </div>
+            </div>
+            <Show when={move || !notice.get().is_empty()}>
+                <div class="notice notice-success" role="status"><span>{notice}</span></div>
+            </Show>
             <section class="card">
-                <h2>{move || if editing_id.get().is_some() { "编辑标签" } else { "新建标签" }}</h2>
+                <div class="card-header">
+                    <h2 class="card-title">{move || if editing_id.get().is_some() { "编辑标签" } else { "新建标签" }}</h2>
+                </div>
                 <form class="form" on:submit=submit>
-                    <label>
-                        "名称"
-                        <input type="text" required bind:value=name />
-                    </label>
-                    <label>
-                        "描述"
-                        <input type="text" bind:value=description />
-                    </label>
-                    <label>
-                        "颜色"
-                        <input type="color" bind:value=color />
-                    </label>
-                    <label>
-                        "图标"
-                        <input type="text" bind:value=icon />
-                    </label>
-                    <label>
-                        "上级标签"
-                        <Suspense fallback=|| view! { <select disabled><option>"加载中…"</option></select> }>
-                            {move || Suspend::new(async move {
-                                let options = match flat_resource.get() {
-                                    Some(Ok(list)) => list,
-                                    _ => Vec::new(),
-                                };
-                                view! {
-                                    <select bind:value=parent_id>
-                                        <option value="">"无上级"</option>
-                                        {options.into_iter().map(|t| view! {
-                                            <option value=t.id.clone()>{t.name}</option>
-                                        }).collect_view()}
-                                    </select>
-                                }
-                            })}
-                        </Suspense>
-                    </label>
+                    <div class="form-grid">
+                        <label class="field">
+                            <span class="field-label">"名称" <span class="field-required">"*"</span></span>
+                            <input type="text" required bind:value=name placeholder="例如：电子设备" />
+                        </label>
+                        <label class="field">
+                            <span class="field-label">"描述"</span>
+                            <input type="text" bind:value=description placeholder="可选说明" />
+                        </label>
+                        <label class="field">
+                            <span class="field-label">"颜色"</span>
+                            <div class="color-field">
+                                <input type="color" bind:value=color />
+                                <span class="mono">{color}</span>
+                            </div>
+                        </label>
+                        <label class="field">
+                            <span class="field-label">"图标"</span>
+                            <input type="text" bind:value=icon placeholder="可选，如 emoji 或图标名" />
+                        </label>
+                        <label class="field">
+                            <span class="field-label">"上级标签"</span>
+                            <Suspense fallback=|| view! { <select disabled><option>"加载中…"</option></select> }>
+                                {move || Suspend::new(async move {
+                                    let options = match flat_resource.get() {
+                                        Some(Ok(list)) => list,
+                                        _ => Vec::new(),
+                                    };
+                                    view! {
+                                        <select bind:value=parent_id>
+                                            <option value="">"无上级"</option>
+                                            {options.into_iter().map(|t| view! {
+                                                <option value=t.id.clone()>{t.name}</option>
+                                            }).collect_view()}
+                                        </select>
+                                    }
+                                })}
+                            </Suspense>
+                        </label>
+                    </div>
+                    <Show when={move || !error.get().is_empty()}>
+                        <div class="notice notice-error" role="alert"><span>{error}</span></div>
+                    </Show>
                     <div class="form-actions">
-                        <button type="submit">"保存"</button>
-                        <button type="button" on:click=move |_| reset.run(())>"取消"</button>
+                        <button type="submit" class="btn btn-primary" disabled={move || busy.get()}>
+                            {move || if busy.get() { "保存中…" } else { "保存" }}
+                        </button>
+                        <button type="button" class="btn btn-secondary" on:click=move |_| reset.run(())>"取消"</button>
                     </div>
                 </form>
-                {move || {
-                    let msg = error.get();
-                    (!msg.is_empty()).then(|| view! { <p class="error">{msg}</p> })
-                }}
             </section>
 
             <section class="card">
-                <h2>"标签列表"</h2>
-                <Suspense fallback=|| view! { <p class="muted">"加载中…"</p> }>
+                <div class="card-header">
+                    <div>
+                        <h2 class="card-title">"标签列表"</h2>
+                        <p class="card-subtitle">"按父子层级展示，后附关联物品数。"</p>
+                    </div>
+                </div>
+                <Suspense fallback=|| view! { <p class="loading-text">"加载中…"</p> }>
                     {move || Suspend::new(async move {
                         match tree_resource.get() {
                             Some(Ok(tags)) if !tags.is_empty() => view! {
@@ -217,9 +259,15 @@ pub fn TagsPage() -> impl IntoView {
                                     {tags.iter().map(|t| render_tag(t, 0)).collect_view()}
                                 </div>
                             }.into_any(),
-                            Some(Ok(_)) => view! { <p class="muted">"还没有标签。"</p> }.into_any(),
-                            Some(Err(e)) => view! { <p class="error">{e.message}</p> }.into_any(),
-                            None => view! { <p class="muted">"加载中…"</p> }.into_any(),
+                            Some(Ok(_)) => view! {
+                                <div class="empty-state">
+                                    <span class="empty-icon" aria-hidden="true">"🏷️"</span>
+                                    <span class="empty-title">"还没有标签"</span>
+                                    <span class="empty-text">"在上方新建第一个标签，用于给物品归类。"</span>
+                                </div>
+                            }.into_any(),
+                            Some(Err(e)) => view! { <div class="notice notice-error" role="alert"><span>{format!("加载失败：{}", e.message)}</span></div> }.into_any(),
+                            None => view! { <p class="loading-text">"加载中…"</p> }.into_any(),
                         }
                     })}
                 </Suspense>
@@ -239,6 +287,8 @@ pub fn TypesPage() -> impl IntoView {
     let is_location = RwSignal::new(false);
     let editing_id = RwSignal::new(Option::<String>::None);
     let error = RwSignal::new(String::new());
+    let notice = RwSignal::new(String::new());
+    let busy = RwSignal::new(false);
 
     let reset: Callback<(), ()> = Callback::new(move |_| {
         name.set(String::new());
@@ -256,12 +306,18 @@ pub fn TypesPage() -> impl IntoView {
         is_location.set(t.is_location);
         editing_id.set(Some(t.id));
         error.set(String::new());
+        notice.set(String::new());
     });
 
     let delete_type = Callback::new(move |id: String| {
+        error.set(String::new());
+        notice.set(String::new());
         spawn_local(async move {
             match api::delete_type(&id).await {
-                Ok(()) => types_resource.refetch(),
+                Ok(()) => {
+                    notice.set("类型已删除".to_string());
+                    types_resource.refetch();
+                }
                 Err(e) => error.set(e.message),
             }
         });
@@ -269,16 +325,21 @@ pub fn TypesPage() -> impl IntoView {
 
     let submit = move |ev: ev::SubmitEvent| {
         ev.prevent_default();
-        let n = name.get().trim().to_string();
+        if busy.get_untracked() {
+            return;
+        }
+        let n = name.get_untracked().trim().to_string();
         if n.is_empty() {
             error.set("名称不能为空".to_string());
             return;
         }
-        let d = description.get();
-        let i = icon.get();
-        let loc = is_location.get();
-        let id = editing_id.get();
+        let d = description.get_untracked();
+        let i = icon.get_untracked();
+        let loc = is_location.get_untracked();
+        let id = editing_id.get_untracked();
         error.set(String::new());
+        notice.set(String::new());
+        busy.set(true);
 
         spawn_local(async move {
             let result = match id {
@@ -302,9 +363,11 @@ pub fn TypesPage() -> impl IntoView {
                 .await
                 .map(|_| ()),
             };
+            busy.set(false);
             match result {
                 Ok(()) => {
                     reset.run(());
+                    notice.set("类型已保存".to_string());
                     types_resource.refetch();
                 }
                 Err(e) => error.set(e.message),
@@ -314,82 +377,116 @@ pub fn TypesPage() -> impl IntoView {
 
     view! {
         <div class="page">
-            <h1>"物品类型管理"</h1>
+            <div class="page-header">
+                <div class="page-heading">
+                    <h1 class="page-title">"物品类型管理"</h1>
+                    <p class="page-subtitle">"区分物品类型与位置类型，位置管理只列出位置类型。"</p>
+                </div>
+                <div class="page-actions">
+                    <a class="btn btn-secondary" href="/locations">"位置管理"</a>
+                    <a class="btn btn-secondary" href="/tags">"标签管理"</a>
+                </div>
+            </div>
+            <Show when={move || !notice.get().is_empty()}>
+                <div class="notice notice-success" role="status"><span>{notice}</span></div>
+            </Show>
             <section class="card">
-                <h2>{move || if editing_id.get().is_some() { "编辑类型" } else { "新建类型" }}</h2>
+                <div class="card-header">
+                    <h2 class="card-title">{move || if editing_id.get().is_some() { "编辑类型" } else { "新建类型" }}</h2>
+                </div>
                 <form class="form" on:submit=submit>
-                    <label>
-                        "名称"
-                        <input type="text" required bind:value=name />
-                    </label>
-                    <label>
-                        "描述"
-                        <input type="text" bind:value=description />
-                    </label>
-                    <label>
-                        "图标"
-                        <input type="text" bind:value=icon />
-                    </label>
-                    <label>
-                        <input type="checkbox" bind:checked=is_location />
-                        "位置类型（取消勾选则为物品类型）"
-                    </label>
+                    <div class="form-grid">
+                        <label class="field">
+                            <span class="field-label">"名称" <span class="field-required">"*"</span></span>
+                            <input type="text" required bind:value=name placeholder="例如：电子产品" />
+                        </label>
+                        <label class="field">
+                            <span class="field-label">"描述"</span>
+                            <input type="text" bind:value=description />
+                        </label>
+                        <label class="field">
+                            <span class="field-label">"图标"</span>
+                            <input type="text" bind:value=icon placeholder="可选，如 emoji 或图标名" />
+                        </label>
+                        <label class="field field-full">
+                            <span class="field-label">"类别"</span>
+                            <span class="checkbox-row">
+                                <input type="checkbox" bind:checked=is_location />
+                                <span>"位置类型（取消勾选则为物品类型）"</span>
+                            </span>
+                        </label>
+                    </div>
+                    <Show when={move || !error.get().is_empty()}>
+                        <div class="notice notice-error" role="alert"><span>{error}</span></div>
+                    </Show>
                     <div class="form-actions">
-                        <button type="submit">"保存"</button>
-                        <button type="button" on:click=move |_| reset.run(())>"取消"</button>
+                        <button type="submit" class="btn btn-primary" disabled={move || busy.get()}>
+                            {move || if busy.get() { "保存中…" } else { "保存" }}
+                        </button>
+                        <button type="button" class="btn btn-secondary" on:click=move |_| reset.run(())>"取消"</button>
                     </div>
                 </form>
-                {move || {
-                    let msg = error.get();
-                    (!msg.is_empty()).then(|| view! { <p class="error">{msg}</p> })
-                }}
             </section>
 
             <section class="card">
-                <h2>"类型列表"</h2>
-                <Suspense fallback=|| view! { <p class="muted">"加载中…"</p> }>
+                <div class="card-header">
+                    <h2 class="card-title">"类型列表"</h2>
+                </div>
+                <Suspense fallback=|| view! { <p class="loading-text">"加载中…"</p> }>
                     {move || Suspend::new(async move {
                         match types_resource.get() {
                             Some(Ok(types)) if !types.is_empty() => view! {
-                                <table class="types-table">
-                                    <thead>
-                                        <tr>
-                                            <th>"名称"</th>
-                                            <th>"描述"</th>
-                                            <th>"图标"</th>
-                                            <th>"类别"</th>
-                                            <th>"操作"</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {types.into_iter().map(|t| {
-                                            let edit = t.clone();
-                                            let kind = if t.is_location { "位置类型" } else { "物品类型" };
-                                            let delete_id = t.id.clone();
-                                            view! {
-                                                <tr>
-                                                    <td>{t.name}</td>
-                                                    <td>{t.description}</td>
-                                                    <td>{t.icon}</td>
-                                                    <td>{kind}</td>
-                                                    <td>
-                                                        <button type="button" on:click=move |_| edit_type.run(edit.clone())>"编辑"</button>
-                                                        <button type="button" on:click=move |_| {
-                                                            let msg = "确定删除该类型？仍有物品使用的类型无法删除。";
-                                                            if web_sys::window().unwrap().confirm_with_message(msg).unwrap_or(false) {
-                                                                delete_type.run(delete_id.clone());
-                                                            }
-                                                        }>"删除"</button>
-                                                    </td>
-                                                </tr>
-                                            }
-                                        }).collect_view()}
-                                    </tbody>
-                                </table>
+                                <div class="table-wrap">
+                                    <table class="table types-table">
+                                        <thead>
+                                            <tr>
+                                                <th>"名称"</th>
+                                                <th>"描述"</th>
+                                                <th>"图标"</th>
+                                                <th>"类别"</th>
+                                                <th>"操作"</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody>
+                                            {types.into_iter().map(|t| {
+                                                let edit = t.clone();
+                                                let kind_badge = if t.is_location { "badge badge-info" } else { "badge badge-muted" };
+                                                let kind = if t.is_location { "位置类型" } else { "物品类型" };
+                                                let delete_id = t.id.clone();
+                                                view! {
+                                                    <tr>
+                                                        <td><strong>{t.name}</strong></td>
+                                                        <td>{if t.description.is_empty() { "—".to_string() } else { t.description }}</td>
+                                                        <td>{if t.icon.is_empty() { "—".to_string() } else { t.icon }}</td>
+                                                        <td><span class=kind_badge>{kind}</span></td>
+                                                        <td>
+                                                            <div class="table-actions">
+                                                                <button type="button" class="btn btn-secondary btn-sm" on:click=move |_| edit_type.run(edit.clone())>"编辑"</button>
+                                                                <button type="button" class="btn btn-danger-ghost btn-sm" on:click=move |_| {
+                                                                    let msg = "确定删除该类型？仍有物品使用的类型无法删除。";
+                                                                    let confirmed = web_sys::window().and_then(|w| w.confirm_with_message(msg).ok()).unwrap_or(false);
+                                                                    if confirmed {
+                                                                        delete_type.run(delete_id.clone());
+                                                                    }
+                                                                }>"删除"</button>
+                                                            </div>
+                                                        </td>
+                                                    </tr>
+                                                }
+                                            }).collect_view()}
+                                        </tbody>
+                                    </table>
+                                </div>
                             }.into_any(),
-                            Some(Ok(_)) => view! { <p class="muted">"还没有类型。"</p> }.into_any(),
-                            Some(Err(e)) => view! { <p class="error">{e.message}</p> }.into_any(),
-                            None => view! { <p class="muted">"加载中…"</p> }.into_any(),
+                            Some(Ok(_)) => view! {
+                                <div class="empty-state">
+                                    <span class="empty-icon" aria-hidden="true">"🗂️"</span>
+                                    <span class="empty-title">"还没有类型"</span>
+                                    <span class="empty-text">"新建物品类型或位置类型后即可创建物品与位置。"</span>
+                                </div>
+                            }.into_any(),
+                            Some(Err(e)) => view! { <div class="notice notice-error" role="alert"><span>{format!("加载失败：{}", e.message)}</span></div> }.into_any(),
+                            None => view! { <p class="loading-text">"加载中…"</p> }.into_any(),
                         }
                     })}
                 </Suspense>

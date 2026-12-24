@@ -1248,39 +1248,175 @@ pub fn entity_exists(conn: &Connection, group_id: &str, id: &str) -> AppResult<b
     Ok(n > 0)
 }
 
-/// Check that referenced type/parent/tags belong to the group.
+/// `Some(is_location)` when the entity type exists in the group.
+fn entity_type_is_location(
+    conn: &Connection,
+    group_id: &str,
+    type_id: &str,
+) -> AppResult<Option<bool>> {
+    let flag: Option<i64> = conn
+        .query_row(
+            "SELECT is_location FROM entity_types WHERE id = ?1 AND group_id = ?2",
+            params![type_id, group_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(flag.map(|v| v != 0))
+}
+
+/// `Some(is_location)` when the entity exists in the group with a known type.
+fn entity_is_location(
+    conn: &Connection,
+    group_id: &str,
+    entity_id: &str,
+) -> AppResult<Option<bool>> {
+    let flag: Option<i64> = conn
+        .query_row(
+            "SELECT et.is_location FROM entities e
+               JOIN entity_types et ON et.id = e.entity_type_id AND et.group_id = e.group_id
+              WHERE e.id = ?1 AND e.group_id = ?2",
+            params![entity_id, group_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(flag.map(|v| v != 0))
+}
+
+fn entity_parent(conn: &Connection, group_id: &str, entity_id: &str) -> AppResult<Option<String>> {
+    let parent: Option<Option<String>> = conn
+        .query_row(
+            "SELECT parent_id FROM entities WHERE id = ?1 AND group_id = ?2",
+            params![entity_id, group_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(parent.flatten())
+}
+
+/// Shared hierarchy checks for the effective (post-update) state of an entity.
+fn validate_ref_hierarchy(
+    conn: &Connection,
+    group_id: &str,
+    is_location: bool,
+    parent_id: Option<&str>,
+    location_id: Option<&str>,
+    self_id: Option<&str>,
+) -> AppResult<()> {
+    if let Some(loc) = location_id {
+        if self_id == Some(loc) {
+            return Err(AppError::Validation("位置不能是自身".into()));
+        }
+        if entity_is_location(conn, group_id, loc)? != Some(true) {
+            return Err(AppError::Validation("所选位置不存在或不是位置类型".into()));
+        }
+        // A location may not point at one of its own descendants: that would
+        // close a loop in the effective-location graph even though the
+        // parent_id tree itself is acyclic.
+        if let Some(id) = self_id {
+            let mut cur = loc.to_string();
+            let mut seen: HashSet<String> = HashSet::new();
+            while seen.insert(cur.clone()) {
+                if cur == id {
+                    return Err(AppError::Validation("位置不能指向自身或下级".into()));
+                }
+                match entity_parent(conn, group_id, &cur)? {
+                    Some(parent) => cur = parent,
+                    None => break,
+                }
+            }
+        }
+    }
+    if let Some(parent) = parent_id {
+        match entity_is_location(conn, group_id, parent)? {
+            None => return Err(AppError::Validation("上级位置不存在".into())),
+            Some(false) if is_location => {
+                return Err(AppError::Validation("上级位置不存在或不是位置类型".into()));
+            }
+            _ => {}
+        }
+    }
+    if is_location && location_id.is_some() {
+        return Err(AppError::Validation(
+            "位置类型实体不能设置所在位置，请使用上级位置(parent_id)表达层级".into(),
+        ));
+    }
+    // Put must be as cycle-safe as PATCH. `self_id` is absent on create
+    // (no id exists yet), present on full update.
+    if let Some(id) = self_id {
+        validate_parent_no_cycle(conn, group_id, id, parent_id)?;
+    }
+    Ok(())
+}
+
+/// Changing a location type to an item type must not orphan a location tree
+/// or leave items pointing at a non-location as their location.
+fn reject_location_downgrade(conn: &Connection, group_id: &str, id: &str) -> AppResult<()> {
+    let child_locations: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM entities c
+           JOIN entity_types ct ON ct.id = c.entity_type_id
+          WHERE c.group_id = ?1 AND c.parent_id = ?2 AND ct.is_location = 1",
+        params![group_id, id],
+        |r| r.get(0),
+    )?;
+    if child_locations > 0 {
+        return Err(AppError::Validation("该位置仍有子位置，不能改为非位置类型".into()));
+    }
+    let referenced: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM entities WHERE group_id = ?1 AND location_id = ?2 AND id <> ?2",
+        params![group_id, id],
+        |r| r.get(0),
+    )?;
+    if referenced > 0 {
+        return Err(AppError::Validation("该位置仍被物品引用为位置，不能改为非位置类型".into()));
+    }
+    Ok(())
+}
+
 /// Validate all references carried by a partial update, including the
-/// nested `Option<Option<String>>` parent/location fields. Only fields that
-/// are actually being set to an id are checked; clearing to null is fine.
+/// nested `Option<Option<String>>` parent/location fields. Fields absent from
+/// the patch keep their stored value while checking the effective state.
 pub fn validate_patch_refs(
     conn: &Connection,
     group_id: &str,
     req: &common::dto::EntityPatch,
+    self_id: Option<&str>,
 ) -> AppResult<()> {
-    if let Some(type_id) = &req.entity_type_id {
-        let ok: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM entity_types WHERE id = ?1 AND group_id = ?2",
-            params![type_id, group_id],
-            |r| r.get(0),
-        )?;
-        if ok == 0 {
-            return Err(AppError::Validation("物品类型不存在".into()));
-        }
-    }
+    let Some(id) = self_id else {
+        return Err(AppError::Validation("缺少待更新实体标识".into()));
+    };
+    let existing = query_optional(
+        conn,
+        "SELECT entity_type_id, parent_id, location_id FROM entities
+          WHERE id = ?1 AND group_id = ?2",
+        &[&id, &group_id],
+        |r| {
+            Ok::<_, rusqlite::Error>((
+                text(r, 0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
+        },
+    )?;
+    let Some((current_type, current_parent, current_location)) = existing else {
+        return Err(AppError::NotFound("物品不存在".into()));
+    };
     // Option<Option<..>>: outer None = not touched; Some(None) = clear to null.
-    for pid in req
-        .parent_id
-        .iter()
-        .flatten()
-        .chain(req.location_id.iter().flatten())
-    {
-        let ok: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM entities WHERE id = ?1 AND group_id = ?2",
-            params![pid, group_id],
-            |r| r.get(0),
-        )?;
-        if ok == 0 {
-            return Err(AppError::Validation("上级位置不存在".into()));
+    let type_id = req.entity_type_id.as_deref().unwrap_or(current_type.as_str());
+    let parent_id = match &req.parent_id {
+        Some(parent) => parent.as_deref(),
+        None => current_parent.as_deref(),
+    };
+    let location_id = match &req.location_id {
+        Some(location) => location.as_deref(),
+        None => current_location.as_deref(),
+    };
+    let Some(is_location) = entity_type_is_location(conn, group_id, type_id)? else {
+        return Err(AppError::Validation("物品类型不存在".into()));
+    };
+    validate_ref_hierarchy(conn, group_id, is_location, parent_id, location_id, Some(id))?;
+    if !is_location {
+        if let Some(true) = entity_type_is_location(conn, group_id, &current_type)? {
+            reject_location_downgrade(conn, group_id, id)?;
         }
     }
     for tid in req.tag_ids.iter().flatten() {
@@ -1305,28 +1441,33 @@ pub fn validate_refs(
     tag_ids: &[String],
     self_id: Option<&str>,
 ) -> AppResult<()> {
-    let type_ok: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM entity_types WHERE id = ?1 AND group_id = ?2",
-        params![type_id, group_id],
-        |r| r.get(0),
-    )?;
-    if type_ok == 0 {
+    let Some(is_location) = entity_type_is_location(conn, group_id, type_id)? else {
         return Err(AppError::Validation("物品类型不存在".into()));
-    }
-    for pid in [parent_id, location_id].into_iter().flatten() {
-        let ok: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM entities WHERE id = ?1 AND group_id = ?2",
-            params![pid, group_id],
-            |r| r.get(0),
-        )?;
-        if ok == 0 {
-            return Err(AppError::Validation("上级位置不存在".into()));
-        }
-    }
-    // PUT must be as cycle-safe as PATCH. `self_id` is absent on create
-    // (no id exists yet), present on full update.
+    };
+    validate_ref_hierarchy(
+        conn,
+        group_id,
+        is_location,
+        parent_id.as_deref(),
+        location_id.as_deref(),
+        self_id,
+    )?;
+    // PUT is a full replacement: check type downgrade against the stored row.
     if let Some(id) = self_id {
-        validate_parent_no_cycle(conn, group_id, id, parent_id.as_deref())?;
+        if !is_location {
+            let current_type: Option<String> = conn
+                .query_row(
+                    "SELECT entity_type_id FROM entities WHERE id = ?1 AND group_id = ?2",
+                    params![id, group_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(current_type) = current_type {
+                if entity_type_is_location(conn, group_id, &current_type)? == Some(true) {
+                    reject_location_downgrade(conn, group_id, id)?;
+                }
+            }
+        }
     }
     for tid in tag_ids {
         let ok: i64 = conn.query_row(
@@ -1532,15 +1673,15 @@ mod tests {
             entity_type_id: Some(foreign_id.into()),
             ..Default::default()
         };
-        assert!(validate_patch_refs(&conn, "g1", &req).is_err());
+        assert!(validate_patch_refs(&conn, "g1", &req, Some("it1")).is_err());
     }
 
     #[test]
     fn put_cycle_is_rejected() {
         let conn = setup();
-        let item_type: String = conn
+        let loc_type: String = conn
             .query_row(
-                "SELECT id FROM entity_types WHERE group_id = 'g1' AND is_location = 0 LIMIT 1",
+                "SELECT id FROM entity_types WHERE group_id = 'g1' AND is_location = 1 LIMIT 1",
                 [],
                 |r| r.get(0),
             )
@@ -1548,7 +1689,7 @@ mod tests {
         // Self-reference and a two-node cycle must both be rejected by the
         // same validator used by PUT and PATCH.
         let self_parent = Some("loc1".to_string());
-        assert!(validate_refs(&conn, "g1", &item_type, &self_parent, &None, &[], Some("loc1")).is_err());
+        assert!(validate_refs(&conn, "g1", &loc_type, &self_parent, &None, &[], Some("loc1")).is_err());
         // loc2 already exists in the fixture; make it a child of loc1.
         conn.execute(
             "UPDATE entities SET parent_id = 'loc1' WHERE id = 'loc2'",
@@ -1556,9 +1697,153 @@ mod tests {
         )
         .unwrap();
         let child_parent = Some("loc2".to_string());
-        assert!(validate_refs(&conn, "g1", &item_type, &child_parent, &None, &[], Some("loc1")).is_err());
+        assert!(validate_refs(&conn, "g1", &loc_type, &child_parent, &None, &[], Some("loc1")).is_err());
         // A legal parent still passes.
-        assert!(validate_refs(&conn, "g1", &item_type, &None, &None, &[], Some("loc1")).is_ok());
+        assert!(validate_refs(&conn, "g1", &loc_type, &None, &None, &[], Some("loc1")).is_ok());
+    }
+
+    fn type_id(conn: &Connection, is_location: bool) -> String {
+        conn.query_row(
+            "SELECT id FROM entity_types WHERE group_id = 'g1' AND is_location = ?1 LIMIT 1",
+            params![bool_sql(is_location)],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn insert_entity(
+        conn: &Connection,
+        id: &str,
+        name: &str,
+        type_id: &str,
+        parent_id: Option<&str>,
+        location_id: Option<&str>,
+    ) {
+        conn.execute(
+            "INSERT INTO entities (id, group_id, name, entity_type_id, parent_id, location_id, quantity, min_quantity, created_at, updated_at)
+             VALUES (?1, 'g1', ?2, ?3, ?4, ?5, 1, 0, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')",
+            params![id, name, type_id, parent_id, location_id],
+        )
+        .unwrap();
+    }
+
+    fn assert_validation(result: AppResult<()>, needle: &str) {
+        match result {
+            Err(AppError::Validation(msg)) => assert!(msg.contains(needle), "unexpected message: {msg}"),
+            other => panic!("expected Validation containing {needle:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn location_reference_must_be_a_location_entity() {
+        let conn = setup();
+        let loc_type = type_id(&conn, true);
+        let item_type = type_id(&conn, false);
+        // The fixture's it1 is a non-location item, so it cannot be used as a location.
+        let bad_location = Some("it1".to_string());
+        assert_validation(
+            validate_refs(&conn, "g1", &item_type, &None, &bad_location, &[], None),
+            "不是位置类型",
+        );
+        // Unknown or cross-group ids are rejected as non-existent locations.
+        let missing = Some("no-such-location".to_string());
+        assert_validation(
+            validate_refs(&conn, "g1", &item_type, &None, &missing, &[], None),
+            "所选位置不存在或不是位置类型",
+        );
+        // A real location is accepted for an item.
+        assert!(validate_refs(&conn, "g1", &item_type, &None, &Some("loc1".into()), &[], None).is_ok());
+        // A location's parent must also be a location, never an item.
+        let item_parent = Some("it1".to_string());
+        assert_validation(
+            validate_refs(&conn, "g1", &loc_type, &item_parent, &None, &[], None),
+            "不是位置类型",
+        );
+        // Items may still nest under other items.
+        assert!(validate_refs(&conn, "g1", &item_type, &item_parent, &None, &[], None).is_ok());
+        // Locations express hierarchy through parent_id, not location_id.
+        assert_validation(
+            validate_refs(&conn, "g1", &loc_type, &None, &Some("loc2".into()), &[], None),
+            "不能设置所在位置",
+        );
+    }
+
+    #[test]
+    fn effective_location_cannot_reference_self_or_descendant() {
+        let conn = setup();
+        let item_type = type_id(&conn, false);
+        // loc2 is a child of loc1.
+        conn.execute("UPDATE entities SET parent_id = 'loc1' WHERE id = 'loc2'", []).unwrap();
+        assert_validation(
+            validate_refs(&conn, "g1", &item_type, &None, &Some("loc1".into()), &[], Some("loc1")),
+            "位置不能是自身",
+        );
+        // Downgrading loc1 while pointing its location_id at its own child is
+        // rejected as a descendant reference before anything else.
+        assert_validation(
+            validate_refs(&conn, "g1", &item_type, &None, &Some("loc2".into()), &[], Some("loc1")),
+            "自身或下级",
+        );
+        let patch = common::dto::EntityPatch {
+            location_id: Some(Some("loc2".into())),
+            ..Default::default()
+        };
+        assert_validation(validate_patch_refs(&conn, "g1", &patch, Some("loc1")), "自身或下级");
+    }
+
+    #[test]
+    fn patch_validates_effective_type_and_parent() {
+        let conn = setup();
+        let item_type = type_id(&conn, false);
+        insert_entity(&conn, "it2", "机顶盒", &item_type, Some("it1"), None);
+        // Partial patches reuse the stored location and parent when omitted.
+        let qty_only = common::dto::EntityPatch { quantity: Some(2.0), ..Default::default() };
+        assert!(validate_patch_refs(&conn, "g1", &qty_only, Some("it1")).is_ok());
+        // Clearing location while keeping the valid stored parent is allowed.
+        let clear_location = common::dto::EntityPatch {
+            location_id: Some(None),
+            ..Default::default()
+        };
+        assert!(validate_patch_refs(&conn, "g1", &clear_location, Some("it1")).is_ok());
+        // A partial PATCH cannot point location_id at a non-location item.
+        let bad_location = common::dto::EntityPatch {
+            location_id: Some(Some("it1".into())),
+            ..Default::default()
+        };
+        assert_validation(validate_patch_refs(&conn, "g1", &bad_location, Some("it2")), "不是位置类型");
+        // A location cannot be moved under an item, while an item may be.
+        let loc_parent_item = common::dto::EntityPatch {
+            parent_id: Some(Some("it1".into())),
+            ..Default::default()
+        };
+        assert_validation(validate_patch_refs(&conn, "g1", &loc_parent_item, Some("loc2")), "不是位置类型");
+        assert!(validate_patch_refs(&conn, "g1", &loc_parent_item, Some("it2")).is_ok());
+        // Locations cannot carry a location_id via PATCH either.
+        let loc_with_location = common::dto::EntityPatch {
+            location_id: Some(Some("loc1".into())),
+            ..Default::default()
+        };
+        assert_validation(
+            validate_patch_refs(&conn, "g1", &loc_with_location, Some("loc2")),
+            "不能设置所在位置",
+        );
+    }
+
+    #[test]
+    fn downgrading_location_with_children_or_references_is_rejected() {
+        let conn = setup();
+        let item_type = type_id(&conn, false);
+        // loc1 is referenced by it1.location_id and therefore cannot become an item.
+        let req = common::dto::EntityPatch {
+            entity_type_id: Some(item_type.clone()),
+            ..Default::default()
+        };
+        assert_validation(validate_patch_refs(&conn, "g1", &req, Some("loc1")), "仍被物品引用");
+        assert_validation(validate_refs(&conn, "g1", &item_type, &None, &None, &[], Some("loc1")), "仍被物品引用");
+        // loc2 has no references but has a child location, so it stays a location.
+        insert_entity(&conn, "loc3", "书桌", &type_id(&conn, true), Some("loc2"), None);
+        assert_validation(validate_patch_refs(&conn, "g1", &req, Some("loc2")), "仍有子位置");
+        assert_validation(validate_refs(&conn, "g1", &item_type, &None, &None, &[], Some("loc2")), "仍有子位置");
     }
 
     #[test]

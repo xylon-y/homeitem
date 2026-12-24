@@ -229,7 +229,17 @@ pub struct EntityQuery {
     pub entity_type_ids: Vec<String>,
     pub parent_ids: Vec<String>,
     pub only_with_photo: bool,
+    /// 仅返回没有照片（无主图附件）的实体。
+    pub only_without_photo: bool,
     pub low_stock: bool,
+    /// 是否包含已归档实体。
+    pub include_archived: bool,
+    /// `Some(true)` 仅位置，`Some(false)` 仅物品，`None` 不过滤。
+    pub is_location: Option<bool>,
+    /// 排除带有任一指定标签的实体。
+    pub negate_tags: bool,
+    /// 标签过滤要求同时匹配全部标签。
+    pub match_all_tags: bool,
     pub order_by: String,
     pub order_direction: String,
 }
@@ -258,8 +268,23 @@ impl EntityQuery {
         if self.only_with_photo {
             push("onlyWithPhoto", "true");
         }
+        if self.only_without_photo {
+            push("onlyWithoutPhoto", "true");
+        }
         if self.low_stock {
             push("lowStock", "true");
+        }
+        if self.include_archived {
+            push("includeArchived", "true");
+        }
+        if let Some(is_loc) = self.is_location {
+            push("isLocation", if is_loc { "true" } else { "false" });
+        }
+        if self.negate_tags {
+            push("negateTags", "true");
+        }
+        if self.match_all_tags {
+            push("matchAllTags", "true");
         }
         if !self.order_by.is_empty() {
             push("orderBy", &self.order_by);
@@ -285,6 +310,30 @@ pub async fn entities_query(query: &EntityQuery) -> Result<Page<EntitySummary>, 
 }
 
 pub async fn entity(id: &str) -> Result<EntityOut, ApiError> { get_json(&format!("/entities/{id}")).await }
+
+/// 按位置列出物品（后端按「有效位置」匹配，包含子树内的物品）。
+pub async fn entities_by_location(
+    location_id: &str,
+    include_archived: bool,
+) -> Result<Page<EntitySummary>, ApiError> {
+    let mut q = EntityQuery::default();
+    q.page_size = 100;
+    q.is_location = Some(false);
+    q.include_archived = include_archived;
+    q.parent_ids.push(location_id.to_string());
+    entities_query(&q).await
+}
+
+/// 列出全部位置实体（含归档开关）；位置实体由 entity_type.is_location = true 决定。
+pub async fn location_entities(include_archived: bool) -> Result<Page<EntitySummary>, ApiError> {
+    let mut q = EntityQuery::default();
+    q.page_size = 100;
+    q.is_location = Some(true);
+    q.include_archived = include_archived;
+    q.order_by = "name".into();
+    q.order_direction = "asc".into();
+    entities_query(&q).await
+}
 
 pub async fn create_entity(req: &EntityCreate) -> Result<EntityOut, ApiError> {
     send_json("POST", "/entities", &serde_json::to_value(req).unwrap()).await

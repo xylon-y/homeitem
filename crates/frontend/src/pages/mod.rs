@@ -3,6 +3,7 @@
 pub mod csvio;
 pub mod dashboard;
 pub mod items;
+pub mod locations;
 pub mod login;
 pub mod maintenance;
 pub mod reminders;

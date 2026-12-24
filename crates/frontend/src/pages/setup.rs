@@ -17,7 +17,8 @@ pub fn SetupPage() -> impl IntoView {
     let on_submit = move |ev: leptos::ev::SubmitEvent| {
         ev.prevent_default();
         busy.set(true);
-        let (n, e, p) = (name.get(), email.get(), password.get());
+        error.set(String::new());
+        let (n, e, p) = (name.get_untracked(), email.get_untracked(), password.get_untracked());
         spawn_local(async move {
             match api::setup(&n, &e, &p).await {
                 Ok(_) => {
@@ -34,29 +35,42 @@ pub fn SetupPage() -> impl IntoView {
     };
 
     view! {
-        <div class="auth-card">
-            <h1>"初始化 homeitem"</h1>
-            <p class="muted">"创建第一个管理员账号，开始管理你的物品。"</p>
-            <form on:submit=on_submit>
-                <label>
-                    "昵称"
-                    <input type="text" bind:value=name required />
-                </label>
-                <label>
-                    "邮箱"
-                    <input type="email" bind:value=email required />
-                </label>
-                <label>
-                    "密码"
-                    <input type="password" bind:value=password required minlength="8" />
-                </label>
-                <Show when={move || !error.get().is_empty()}>
-                    <p class="error">{error}</p>
-                </Show>
-                <button type="submit" disabled={move || busy.get()}>
-                    {move || if busy.get() { "创建中…" } else { "创建并进入" }}
-                </button>
-            </form>
+        <div class="auth-wrap">
+            <a class="auth-brand" href="/">
+                <span class="brand-mark" aria-hidden="true">"h"</span>
+                <span class="auth-brand-name">"homeitem"</span>
+            </a>
+            <div class="auth-card">
+                <h1 class="auth-title">"初始化 homeitem"</h1>
+                <p class="auth-subtitle">"创建第一个管理员账号，开始管理你的物品。"</p>
+                <form class="form" on:submit=on_submit>
+                    <label class="field">
+                        <span class="field-label">"昵称"</span>
+                        <input type="text" bind:value=name autocomplete="name" required />
+                    </label>
+                    <label class="field">
+                        <span class="field-label">"邮箱"</span>
+                        <input type="email" bind:value=email autocomplete="email" required />
+                    </label>
+                    <label class="field">
+                        <span class="field-label">"密码"</span>
+                        <input type="password" bind:value=password autocomplete="new-password" required minlength="8" />
+                        <span class="field-hint">"至少 8 位字符"</span>
+                    </label>
+                    <Show when={move || !error.get().is_empty()}>
+                        <div class="notice notice-error" role="alert"><span>{error}</span></div>
+                    </Show>
+                    <div class="form-actions">
+                        <button type="submit" class="btn btn-primary" disabled={move || busy.get()}>
+                            {move || if busy.get() { "创建中…" } else { "创建并进入" }}
+                        </button>
+                    </div>
+                </form>
+                <div class="auth-footer">
+                    <span class="muted">"已有账号？"</span>
+                    <a href="/">"前往登录"</a>
+                </div>
+            </div>
         </div>
     }
 }

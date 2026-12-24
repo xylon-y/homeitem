@@ -323,6 +323,24 @@ pub fn upsert_row(
     // id in that case) into the `import_ref` column, closing the legacy gap
     // for every future import.
     let existing = super::entities::find_by_import_ref(conn, group_id, &row.import_ref)?;
+    // CSV rows are items. Never let an id/import_ref collision retarget a
+    // location row: the UPDATE below would write `location_id` onto a
+    // location entity, which the entity API forbids.
+    if let Some(existing_id) = existing.as_deref() {
+        let existing_is_location: Option<i64> = query_optional(
+            conn,
+            "SELECT et.is_location FROM entities e
+               JOIN entity_types et ON et.id = e.entity_type_id
+              WHERE e.id = ?1 AND e.group_id = ?2",
+            &[&existing_id, &group_id],
+            |r| r.get(0),
+        )?;
+        if existing_is_location == Some(1) {
+            return Err(crate::error::AppError::Validation(
+                "该导入引用对应位置实体，不能作为物品导入".into(),
+            ));
+        }
+    }
     let location_id = super::csvio::resolve_location_path(conn, group_id, &row.location_path)?;
     let tag_ids: Vec<String> = row
         .tags
@@ -330,14 +348,26 @@ pub fn upsert_row(
         .map(|t| super::csvio::resolve_tag(conn, group_id, t))
         .collect::<AppResult<Vec<_>>>()?;
 
-    let (id, created) = match existing {
-        Some(id) => (id, false),
+    let (id, created) = match existing.as_deref() {
+        Some(id) => (id.to_string(), false),
         None => (uuid::Uuid::new_v4().to_string(), true),
     };
 
     // All items import as the group's default "Item" type; recreate the seed
     // if a user deleted it while the group had no items.
     let (_, item_type) = super::taxonomy::ensure_default_types(conn, group_id)?;
+    // Route imports through the same reference invariants as the entity API:
+    // the resolved location must be a location entity, and updates must keep
+    // whatever is being written valid for the existing row.
+    super::entities::validate_refs(
+        conn,
+        group_id,
+        &item_type,
+        &None,
+        &location_id,
+        &tag_ids,
+        if created { None } else { existing.as_deref() },
+    )?;
 
     if created {
         conn.execute(
@@ -497,5 +527,95 @@ mod tests {
         let row = ImportRow { import_ref: String::new(), name: "无锚点".into(), ..Default::default() };
         let (_, created) = upsert_row(&conn, "g1", &row).unwrap();
         assert!(created, "空 ref 不允许按 id 兜底（ref 就是 id 的极端自匹配）");
+    }
+
+    #[test]
+    fn csv_import_builds_location_hierarchy_without_location_refs_on_locations() {
+        let conn = mem_conn();
+        let (loc_type, item_type) = super::super::taxonomy::seed_defaults(&conn, "g1").unwrap();
+        // A plain item sharing the path segment's name must not be mistaken for a location.
+        conn.execute(
+            "INSERT INTO entities (id, group_id, name, entity_type_id, created_at, updated_at)
+             VALUES ('same-name', 'g1', '书房', ?1, '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')",
+            params![item_type],
+        )
+        .unwrap();
+        let row = ImportRow {
+            import_ref: "imp-1".into(),
+            name: "台灯".into(),
+            location_path: "书房 / 书柜 / 上层".into(),
+            tags: vec!["照明".into()],
+            ..Default::default()
+        };
+        let (id, created) = upsert_row(&conn, "g1", &row).unwrap();
+        assert!(created);
+
+        // Every path segment is a location entity linked only through parent_id.
+        let mut parent: Option<String> = None;
+        for name in ["书房", "书柜", "上层"] {
+            let (loc_id, loc_parent, loc_location, is_loc): (String, Option<String>, Option<String>, i64) = conn
+                .query_row(
+                    "SELECT e.id, e.parent_id, e.location_id, et.is_location
+                       FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+                      WHERE e.group_id = 'g1' AND e.name = ?1 AND et.is_location = 1",
+                    params![name],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .unwrap();
+            assert_eq!(is_loc, 1);
+            assert_eq!(loc_parent, parent, "{name} parent chain");
+            assert_eq!(loc_location, None, "locations express hierarchy via parent_id only");
+            parent = Some(loc_id);
+        }
+        // The imported item uses the default Item type and points at the leaf location.
+        let (row_type, loc_id): (String, Option<String>) = conn
+            .query_row(
+                "SELECT entity_type_id, location_id FROM entities WHERE id = ?1",
+                params![id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(row_type, item_type);
+        assert_eq!(loc_id, parent);
+        assert_ne!(row_type, loc_type);
+        // Re-importing the same path is idempotent and still validates.
+        let (again_id, again_created) = upsert_row(&conn, "g1", &row).unwrap();
+        assert_eq!(again_id, id);
+        assert!(!again_created);
+        let locations: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM entities e JOIN entity_types et ON et.id = e.entity_type_id
+                  WHERE e.group_id = 'g1' AND et.is_location = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(locations, 3, "no duplicate locations on re-import");
+    }
+
+    #[test]
+    fn csv_import_rejects_reference_colliding_with_location_entity() {
+        let conn = mem_conn();
+        let loc_id = resolve_location_path(&conn, "g1", "厨房").unwrap().unwrap();
+        let row = ImportRow {
+            import_ref: loc_id.clone(),
+            name: "误撞位置".into(),
+            location_path: "厨房".into(),
+            ..Default::default()
+        };
+        let err = upsert_row(&conn, "g1", &row).unwrap_err();
+        assert!(matches!(err, crate::error::AppError::Validation(ref m) if m.contains("位置实体")), "unexpected: {err:?}");
+        // The location row must stay untouched: no name overwrite, no location_id, no ref.
+        let (name, parent, location, import_ref): (String, Option<String>, Option<String>, String) = conn
+            .query_row(
+                "SELECT name, parent_id, location_id, import_ref FROM entities WHERE id = ?1",
+                params![loc_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "厨房");
+        assert_eq!(parent, None);
+        assert_eq!(location, None);
+        assert_eq!(import_ref, "");
     }
 }

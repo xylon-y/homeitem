@@ -149,7 +149,7 @@ pub async fn patch_entity(depot: &mut salvo::Depot, req: &mut salvo::Request) ->
     let body: EntityPatch = json_body(req).await?;
     let gid = auth.group_id.clone();
     let out = with_write(pool, move |conn| {
-        repo::validate_patch_refs(conn, &gid, &body)?;
+        repo::validate_patch_refs(conn, &gid, &body, Some(&id))?;
         repo::patch(conn, &gid, &id, &body)?;
         repo::get(conn, &gid, &id)
     })

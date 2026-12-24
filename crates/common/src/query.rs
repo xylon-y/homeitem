@@ -88,7 +88,9 @@ pub struct RemindersQuery {
     pub within: i64,
     pub include_overdue: bool,
     pub include_done: bool,
-    /// Comma separated: warranty,reminder,maintenance,lowStock (default all).
+    /// Comma separated: warranty,reminder,maintenance,lowstock (default all).
+    /// Matching is case-insensitive; [`RemindersQuery::kinds`] returns the
+    /// canonical lowercase tokens.
     pub kinds: Option<String>,
 }
 
@@ -101,14 +103,19 @@ impl Default for RemindersQuery {
 impl RemindersQuery {
     /// Which reminder kinds to include (all when `kinds` is absent).
     pub fn kinds(&self) -> Vec<String> {
-        match self.kinds.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => raw
-                .split(',')
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-                .map(ToString::to_string)
-                .collect(),
-            _ => vec!["warranty".into(), "reminder".into(), "maintenance".into(), "lowStock".into()],
+        let mut out: Vec<String> = Vec::new();
+        if let Some(raw) = self.kinds.as_deref() {
+            for token in raw.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let token = token.to_ascii_lowercase();
+                if !out.contains(&token) {
+                    out.push(token);
+                }
+            }
+        }
+        if out.is_empty() {
+            vec!["warranty".into(), "reminder".into(), "maintenance".into(), "lowstock".into()]
+        } else {
+            out
         }
     }
 }
@@ -151,6 +158,23 @@ mod tests {
         assert_eq!(q.tags.as_deref(), Some("a,b"));
         assert_eq!(q.page_size(), 10);
         assert_eq!(q.is_location, Some(true));
+    }
+
+    #[test]
+    fn reminders_kinds_are_lowercase_and_case_insensitive() {
+        let all = RemindersQuery::default().kinds();
+        assert_eq!(all, vec!["warranty", "reminder", "maintenance", "lowstock"]);
+        for raw in ["lowStock", "lowstock", "LOWSTOCK"] {
+            let q = RemindersQuery { kinds: Some(raw.into()), ..Default::default() };
+            assert_eq!(q.kinds(), vec!["lowstock"], "raw={raw}");
+        }
+        let mixed = RemindersQuery {
+            kinds: Some(" Warranty , LOWSTOCK, maintenance , lowStock ".into()),
+            ..Default::default()
+        };
+        assert_eq!(mixed.kinds(), vec!["warranty", "lowstock", "maintenance"]);
+        let blank = RemindersQuery { kinds: Some(" , ".into()), ..Default::default() };
+        assert_eq!(blank.kinds(), all);
     }
 
     /// Minimal urlencoded deserializer for tests without extra deps.
