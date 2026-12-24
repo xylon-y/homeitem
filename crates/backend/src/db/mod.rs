@@ -1,5 +1,6 @@
 //! SQLite access layer: r2d2 pool + spawn_blocking wrappers.
 
+pub mod backup;
 pub mod migrations;
 pub mod repo;
 

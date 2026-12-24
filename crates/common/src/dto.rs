@@ -494,8 +494,8 @@ where
 
 /// Partial update (mirrors upstream EntityPatch).
 ///
-/// `parentId` / `locationId` 使用 double_option 三层语义：
-/// 缺字段 = 未触碰，`null` = 清除引用，字符串 = 设置引用。
+/// `parentId` / `locationId` / `tagIds` 使用 double_option 三层语义：
+/// 缺字段 = 未触碰，`null` = 清除引用/标签，带值 = 设置引用/标签。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EntityPatch {
@@ -508,8 +508,8 @@ pub struct EntityPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quantity: Option<f64>,
     /// 整体替换标签集合：缺字段 = 未触碰，`[]` / `null` = 清空全部标签。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tag_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "double_option")]
+    pub tag_ids: Option<Option<Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<bool>,
 }
@@ -751,6 +751,103 @@ fn default_attachment_type() -> String {
     "attachment".to_string()
 }
 
+// ---------------------------------------------------------------------------
+// backup / restore (shared by backend API and Leptos frontend)
+// ---------------------------------------------------------------------------
+
+/// Manifest embedded as the last entry of a `.tar.gz` backup.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupManifest {
+    /// Must be exactly `homeitem-backup`.
+    pub format: String,
+    /// Archive layout version; `1` is the only supported value for now.
+    pub format_version: u32,
+    /// RFC3339 UTC creation timestamp.
+    pub created_at: String,
+    /// Version of the application that produced the backup.
+    pub app_version: String,
+    /// `PRAGMA user_version` of the snapshotted database.
+    pub schema_user_version: i64,
+    pub db: DbFileInfo,
+    pub attachments: AttachmentIndex,
+    pub counts: EntityCounts,
+}
+
+/// Checksum metadata for the snapshotted SQLite file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DbFileInfo {
+    /// Fixed archive path: `db/homeitem.db`.
+    pub path: String,
+    pub size_bytes: u64,
+    /// Lowercase 64-digit SHA-256 hex digest.
+    pub sha256: String,
+}
+
+/// Attachment index stored in the manifest.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentIndex {
+    pub count: usize,
+    pub total_bytes: u64,
+    pub entries: Vec<AttachmentChecksum>,
+}
+
+/// Per-attachment checksum; `path` is an archive-relative `attachments/...` path.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentChecksum {
+    pub path: String,
+    pub size_bytes: u64,
+    pub sha256: String,
+}
+
+/// Per-table row counts, read from the snapshot database (not the live one).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntityCounts {
+    pub entities: i64,
+    pub locations: i64,
+    pub tags: i64,
+    pub entity_fields: i64,
+    pub attachments: i64,
+    pub maintenance: i64,
+    pub notifiers: i64,
+    pub users: i64,
+    pub groups: i64,
+    pub invitations: i64,
+}
+
+/// Read-only response for `POST /backup/import/preview`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupPreviewOut {
+    pub format: String,
+    pub format_version: u32,
+    pub created_at: String,
+    pub app_version: String,
+    pub schema_user_version: i64,
+    pub size_bytes: u64,
+    pub counts: EntityCounts,
+    /// Hard gates (format/schema/checksums) all passed.
+    pub compatible: bool,
+    /// Non-fatal notices, e.g. a differing application version.
+    pub warnings: Vec<String>,
+    pub checksum_verified: bool,
+}
+
+/// Response for a successful `POST /backup/import`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupRestoreOut {
+    pub restored_at: String,
+    pub format_version: u32,
+    pub counts: EntityCounts,
+    pub tokens_revoked: bool,
+    pub message: String,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -783,6 +880,33 @@ mod tests {
     }
 
     #[test]
+    fn backup_dto_wire_names_are_camel_case() {
+        let m = BackupManifest {
+            format: "homeitem-backup".into(),
+            format_version: 1,
+            created_at: "2026-12-15T08:30:00Z".into(),
+            app_version: "0.1.0".into(),
+            schema_user_version: 4,
+            db: DbFileInfo {
+                path: "db/homeitem.db".into(),
+                size_bytes: 42,
+                sha256: "a".repeat(64),
+            },
+            attachments: AttachmentIndex {
+                count: 0,
+                total_bytes: 0,
+                entries: Vec::new(),
+            },
+            counts: EntityCounts::default(),
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert!(s.contains("formatVersion"), "{s}");
+        assert!(s.contains("schemaUserVersion"), "{s}");
+        assert!(s.contains("sizeBytes"), "{s}");
+        assert!(s.contains("entityFields"), "{s}");
+    }
+
+    #[test]
     fn patch_missing_field_means_untouched() {
         let v: EntityPatch = serde_json::from_str(r#"{"quantity": 2.0}"#).unwrap();
         assert!(v.parent_id.is_none(), "缺字段必须是外层 None（未触碰）");
@@ -806,13 +930,19 @@ mod tests {
                 .unwrap();
         assert_eq!(v.parent_id, Some(Some("p1".into())));
         assert_eq!(v.location_id, Some(Some("l1".into())));
-        assert_eq!(v.tag_ids, Some(vec!["t1".to_string()]));
+        assert_eq!(v.tag_ids, Some(Some(vec!["t1".to_string()])));
     }
 
     #[test]
     fn patch_empty_tag_list_means_clear() {
         let v: EntityPatch = serde_json::from_str(r#"{"tagIds": []}"#).unwrap();
-        assert_eq!(v.tag_ids, Some(Vec::new()), "空数组 = 清空标签集合");
+        assert_eq!(v.tag_ids, Some(Some(Vec::new())), "空数组 = 清空标签集合");
+    }
+
+    #[test]
+    fn patch_null_tag_ids_means_clear() {
+        let v: EntityPatch = serde_json::from_str(r#"{"tagIds": null}"#).unwrap();
+        assert_eq!(v.tag_ids, Some(None), "显式 null = 清空标签集合（与 parentId 一致）");
     }
 
     #[test]

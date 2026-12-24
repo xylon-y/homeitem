@@ -15,6 +15,8 @@ pub struct Config {
     pub cors_origins: Vec<String>,
     pub dev_cors: bool,
     pub max_upload_mb: u64,
+    /// Maximum accepted compressed backup size in MiB (env override).
+    pub max_backup_mb: u64,
     pub static_dir: Option<PathBuf>,
     /// SMTP relay, e.g. "smtp://user:pass@mail.example.com:587" or
     /// "smtp://mail.example.com:25" (no auth).
@@ -71,6 +73,7 @@ impl Config {
             cors_origins,
             dev_cors: env_bool("HOMEITEM_DEV_CORS", false),
             max_upload_mb: env_str("HOMEITEM_MAX_UPLOAD_MB", "25").parse().unwrap_or(25),
+            max_backup_mb: env_str("HOMEITEM_MAX_BACKUP_MB", "200").parse().unwrap_or(200).max(1),
             static_dir: std::env::var("HOMEITEM_STATIC_DIR").ok().map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()),
             smtp_url,
             mail_from: env_str("HOMEITEM_MAIL_FROM", "homeitem@localhost"),
@@ -91,6 +94,7 @@ impl Config {
             cors_origins: Vec::new(),
             dev_cors: false,
             max_upload_mb: 25,
+            max_backup_mb: 200,
             static_dir: None,
             smtp_url: None,
             mail_from: "homeitem@localhost".into(),

@@ -27,11 +27,25 @@ pub enum AppError {
     Database(#[from] rusqlite::Error),
     #[error("{0}")]
     Pool(#[from] r2d2::Error),
+    /// Stable backup/restore error code with an explicit HTTP status.
+    /// Messages are composed from server-side constants only, so they are
+    /// safe to send verbatim (unlike `Internal` causes).
+    #[error("{message}")]
+    Coded {
+        status: StatusCode,
+        code: &'static str,
+        message: String,
+    },
 }
 
 pub type AppResult<T> = Result<T, AppError>;
 
 impl AppError {
+    /// Build a backup/restore error with an explicit machine code and status.
+    pub fn coded(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self::Coded { status, code, message: message.into() }
+    }
+
     /// Stable machine-readable code for the wire format.
     pub fn code(&self) -> &'static str {
         match self {
@@ -44,10 +58,12 @@ impl AppError {
             Self::PayloadTooLarge(_) => "PAYLOAD_TOO_LARGE",
             Self::Internal(_) => "INTERNAL",
             Self::Database(_) | Self::Pool(_) => "INTERNAL",
+            Self::Coded { code, .. } => code,
         }
     }
 
-    fn status(&self) -> StatusCode {
+    /// HTTP status used when rendering this error (also used for log grading).
+    pub fn status(&self) -> StatusCode {
         match self {
             Self::NotFound(_) => StatusCode::NOT_FOUND,
             Self::BadRequest(_) | Self::Validation(_) => StatusCode::BAD_REQUEST,
@@ -58,6 +74,7 @@ impl AppError {
             Self::Internal(_) | Self::Database(_) | Self::Pool(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
+            Self::Coded { status, .. } => *status,
         }
     }
 
@@ -67,6 +84,7 @@ impl AppError {
             Self::Internal(_) | Self::Database(_) | Self::Pool(_) => {
                 ApiError::new(self.code(), "internal server error")
             }
+            Self::Coded { code, message, .. } => ApiError::new(*code, message.clone()),
             other => ApiError::new(other.code(), other.to_string()),
         }
     }
@@ -100,6 +118,14 @@ mod tests {
         let p = e.payload();
         assert_eq!(p.code, "INTERNAL");
         assert!(!p.error.contains("password"));
+    }
+
+    #[test]
+    fn coded_error_keeps_backup_code_and_status() {
+        let e = AppError::coded(StatusCode::PAYLOAD_TOO_LARGE, "BACKUP_TOO_LARGE", "备份文件过大");
+        assert_eq!(e.code(), "BACKUP_TOO_LARGE");
+        assert_eq!(e.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(e.payload().error, "备份文件过大");
     }
 
     #[test]
