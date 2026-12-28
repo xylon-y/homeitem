@@ -203,8 +203,23 @@ pub async fn duplicate_entity(depot: &mut salvo::Depot, req: &mut salvo::Request
     // The repo stores new attachment paths under the new entity id; actually
     // copy the bytes so the duplicate's attachments resolve on disk.
     for (old_rel, new_rel) in copied {
-        let src = config.upload_dir.join(&old_rel);
-        let dst = config.upload_dir.join(&new_rel);
+        // 与删除/附件路径一致：DB 里的相对路径必须经 safe_join 校验，
+        // 否则被污染的 attachments.path 可让复制读写逃逸上传目录。
+        // 单条路径非法只跳过该文件并记 warn，不影响整个复制事务的结果。
+        let src = match crate::db::safe_join(&config.upload_dir, &old_rel) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(%e, rel = %old_rel, "skip attachment path outside upload dir on duplicate");
+                continue;
+            }
+        };
+        let dst = match crate::db::safe_join(&config.upload_dir, &new_rel) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(%e, rel = %new_rel, "skip attachment path outside upload dir on duplicate");
+                continue;
+            }
+        };
         if let Some(parent) = dst.parent() {
             let _ = std::fs::create_dir_all(parent);
         }

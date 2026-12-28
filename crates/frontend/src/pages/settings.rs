@@ -1,8 +1,11 @@
 //! 设置页：个人信息、组成员与邀请、组设置。
 
+use common::dto::BackupPreviewOut;
 use common::GroupRole;
+use leptos::ev;
 use leptos::prelude::*;
 use leptos::task::spawn_local;
+use wasm_bindgen::JsCast;
 
 use crate::api;
 
@@ -73,6 +76,15 @@ pub fn SettingsPage() -> impl IntoView {
             }
         }
     });
+
+    // ---- 备份与恢复（仅 owner 渲染） ----
+    let backup_busy = RwSignal::new(false);
+    let backup_error = RwSignal::new(String::new());
+    let backup_notice = RwSignal::new(String::new());
+    let import_file = RwSignal::new(None::<(String, Vec<u8>)>);
+    let import_preview = RwSignal::new(None::<BackupPreviewOut>);
+    let confirm_checked = RwSignal::new(false);
+    let show_confirm = RwSignal::new(false);
 
     view! {
         <div class="page">
@@ -289,6 +301,184 @@ pub fn SettingsPage() -> impl IntoView {
                     </Show>
                 </section>
             </div>
+
+            <Show when=move || matches!(user.get(), Some(Ok(u)) if u.role == GroupRole::Owner)>
+                <section class="card backup-card">
+                    <div class="card-header">
+                        <div>
+                            <h2 class="card-title">"备份与恢复"</h2>
+                            <p class="card-subtitle">"导出完整数据包，或从备份恢复整个账本。仅所有者可操作。"</p>
+                        </div>
+                    </div>
+                    <div class="form-section">
+                        <h3 class="form-section-title">"导出完整备份"</h3>
+                        <p class="field-hint">"包含全部物品、位置、标签、照片和账号信息；不包含登录密钥与邮件密码。请妥善保管备份文件。"</p>
+                        <div class="form-actions">
+                            <button
+                                type="button"
+                                class="btn btn-primary"
+                                disabled=move || backup_busy.get()
+                                on:click=move |_| {
+                                    backup_busy.set(true);
+                                    backup_error.set(String::new());
+                                    backup_notice.set(String::new());
+                                    spawn_local(async move {
+                                        match api::export_backup().await {
+                                            Ok(()) => backup_notice.set("备份已开始下载，请妥善保存".to_string()),
+                                            Err(e) => backup_error.set(e.message),
+                                        }
+                                        backup_busy.set(false);
+                                    });
+                                }
+                            >
+                                {move || if backup_busy.get() { "正在生成备份…" } else { "导出备份（.tar.gz）" }}
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="form-section">
+                        <h3 class="form-section-title">"从备份恢复（仅空账本）"</h3>
+                        <p class="field-hint">"恢复会替换当前全部数据并让当前登录失效；请先导出一份当前备份。"</p>
+                        <label class="field">
+                            <span class="field-label">"选择备份文件（.tar.gz）"</span>
+                            <input
+                                type="file"
+                                accept=".tar.gz,application/gzip"
+                                disabled=move || backup_busy.get()
+                                on:change=move |ev: ev::Event| {
+                                    let Some(input) = ev
+                                        .target()
+                                        .and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok())
+                                    else { return };
+                                    let Some(files) = input.files() else { return };
+                                    let Some(file) = files.get(0) else { return };
+                                    let name = file.name();
+                                    backup_busy.set(true);
+                                    backup_error.set(String::new());
+                                    backup_notice.set(String::new());
+                                    import_preview.set(None);
+                                    confirm_checked.set(false);
+                                    show_confirm.set(false);
+                                    spawn_local(async move {
+                                        let loaded = wasm_bindgen_futures::JsFuture::from(file.array_buffer()).await;
+                                        match loaded {
+                                            Ok(buffer) => {
+                                                let bytes = js_sys::Uint8Array::new(&buffer).to_vec();
+                                                match api::preview_backup(&name, bytes.clone()).await {
+                                                    Ok(p) => {
+                                                        import_file.set(Some((name.clone(), bytes)));
+                                                        import_preview.set(Some(p));
+                                                    }
+                                                    Err(e) => backup_error.set(e.message),
+                                                }
+                                            }
+                                            Err(e) => backup_error.set(format!("读取文件失败: {e:?}")),
+                                        }
+                                        backup_busy.set(false);
+                                    });
+                                }
+                            />
+                        </label>
+
+                        <Show
+                            when=move || import_preview.get().is_some()
+                            fallback=|| view! { <p class="field-hint">"尚未选择备份文件。"</p> }
+                        >
+                            {move || {
+                                let preview = import_preview.get().unwrap();
+                                view! {
+                                    <dl class="info-list backup-preview">
+                                        <dt>"备份时间"</dt><dd>{preview.created_at.clone()}</dd>
+                                        <dt>"来源版本"</dt><dd>{preview.app_version.clone()}</dd>
+                                        <dt>"格式版本"</dt><dd>{preview.format_version.to_string()}</dd>
+                                        <dt>"数据统计"</dt>
+                                        <dd>{format!("物品 {} · 位置 {} · 附件 {} · 用户 {}",
+                                            preview.counts.entities, preview.counts.locations,
+                                            preview.counts.attachments, preview.counts.users)}</dd>
+                                        <dt>"校验状态"</dt>
+                                        <dd>{if preview.checksum_verified { "已通过" } else { "未通过" }}</dd>
+                                    </dl>
+                                    <Show when=move || !preview.compatible>
+                                        <div class="notice notice-error" role="alert"><span>"该备份版本不受支持，无法恢复"</span></div>
+                                    </Show>
+                                    {preview.warnings.iter().map(|w| view! { <div class="notice notice-warning"><span>{w.clone()}</span></div> }).collect_view()}
+                                }
+                            }}
+                        </Show>
+
+                        <div class="form-actions">
+                            <button
+                                type="button"
+                                class="btn btn-secondary"
+                                disabled=move || {
+                                    backup_busy.get()
+                                        || import_preview.get().is_none()
+                                        || !import_preview.get().map(|p| p.compatible).unwrap_or(false)
+                                }
+                                on:click=move |_| {
+                                    confirm_checked.set(false);
+                                    show_confirm.set(true);
+                                }
+                            >
+                                "下一步：确认恢复"
+                            </button>
+                        </div>
+
+                        <Show when=move || show_confirm.get()>
+                            <div class="notice notice-warning backup-confirm" role="alertdialog" aria-label="危险操作确认">
+                                <h3 class="form-section-title">"危险操作确认"</h3>
+                                <p>"恢复会清空当前账本并覆盖全部数据，且当前登录会失效。"</p>
+                                <label class="checkbox">
+                                    <input type="checkbox" bind:checked=confirm_checked />
+                                    <span>"我理解：恢复将替换当前所有数据，且当前登录会失效"</span>
+                                </label>
+                                <div class="form-actions">
+                                    <button
+                                        type="button"
+                                        class="btn btn-danger"
+                                        disabled=move || {
+                                            !confirm_checked.get() || backup_busy.get()
+                                                || !import_preview.get().map(|p| p.compatible).unwrap_or(false)
+                                        }
+                                        on:click=move |_| {
+                                            let Some((name, bytes)) = import_file.get() else { return };
+                                            backup_busy.set(true);
+                                            backup_error.set(String::new());
+                                            backup_notice.set(String::new());
+                                            show_confirm.set(false);
+                                            spawn_local(async move {
+                                                match api::import_backup(&name, bytes).await {
+                                                    Ok(_) => {
+                                                        api::logout();
+                                                        if let Some(w) = web_sys::window() {
+                                                            let _ = w.alert_with_message("恢复完成，请用原账号密码重新登录");
+                                                            let _ = w.location().set_href("/login");
+                                                        }
+                                                    }
+                                                    Err(e) => {
+                                                        backup_error.set(format!("{}（当前数据未被改动）", e.message));
+                                                        backup_busy.set(false);
+                                                    }
+                                                }
+                                            });
+                                        }
+                                    >
+                                        "确认恢复"
+                                    </button>
+                                    <button type="button" class="btn btn-secondary" on:click=move |_| show_confirm.set(false)>"取消"</button>
+                                </div>
+                            </div>
+                        </Show>
+                    </div>
+
+                    <Show when={move || !backup_error.get().is_empty()}>
+                        <div class="notice notice-error" role="alert"><span>{backup_error}</span></div>
+                    </Show>
+                    <Show when={move || !backup_notice.get().is_empty()}>
+                        <div class="notice notice-success" role="status"><span>{backup_notice}</span></div>
+                    </Show>
+                </section>
+            </Show>
 
             <section class="card">
                 <div class="card-header">
